@@ -19,8 +19,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,24 +38,13 @@ fun AddTransactionScreen(
 ) {
     val vm: MainViewModel = viewModel()
     var customerName by remember { mutableStateOf("") }
+    val confirmation = rememberOperationConfirmation()
 
     RadafiqBackground {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.12f),
             topBar = {
-                TopAppBar(
-                    title = { Text("Add Customer") },
-                    navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                    actions = {},
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.12f),
-                        titleContentColor = MaterialTheme.colorScheme.onBackground
-                    )
-                )
+                LedgerBackBar(title = "Add customer", onBack = onNavigateBack)
             }
         ) { paddingValues ->
             Column(
@@ -65,7 +52,7 @@ fun AddTransactionScreen(
                     .fillMaxSize()
                     .padding(paddingValues)
                     .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
+                    .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 PageHeader(
@@ -90,8 +77,9 @@ fun AddTransactionScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
                         onClick = {
-                            vm.addCustomer(customerName) { customerId ->
-                                onCustomerAdded(customerId)
+                            val name = customerName.trim()
+                            confirmation.request("Create customer?", "Create a ledger for ${name}.", "Create customer") {
+                                vm.addCustomer(name, onCustomerAdded)
                             }
                         },
                         modifier = Modifier

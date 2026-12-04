@@ -81,50 +81,23 @@ class DriveBackupRepository {
 
     private fun findBackupFileId(accessToken: String): String? {
         val query = URLEncoder.encode("name='$BACKUP_FILE_NAME' and trashed=false", "UTF-8")
-        val url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&fields=files(id,name,modifiedTime)&q=$query"
-        val connection = openConnection(url = url, accessToken = accessToken, method = "GET")
-
-        try {
-            ensureSuccess(connection)
-            val response = connection.inputStream.bufferedReader().use(BufferedReader::readText)
-            val files = JSONObject(response).optJSONArray("files") ?: JSONArray()
-            if (files.length() == 0) return null
-
-            // Find the latest file
-            var latestId: String? = null
-            var latestModified = ""
-            val allIds = mutableListOf<String>()
-            for (index in 0 until files.length()) {
-                val file = files.getJSONObject(index)
-                val id = file.optString("id")
-                val modifiedTime = file.optString("modifiedTime")
-                allIds.add(id)
-                if (latestId == null || modifiedTime > latestModified) {
-                    latestId = id
-                    latestModified = modifiedTime
-                }
+        val endpoint = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder" +
+            "&orderBy=modifiedTime%20desc&pageSize=1&fields=nextPageToken,files(id)&q=$query"
+        var pageToken: String? = null
+        do {
+            val url = pageToken?.let { "$endpoint&pageToken=${URLEncoder.encode(it, "UTF-8")}" } ?: endpoint
+            val connection = openConnection(url, accessToken, method = "GET")
+            try {
+                ensureSuccess(connection)
+                val response = JSONObject(connection.inputStream.bufferedReader().use(BufferedReader::readText))
+                val id = response.optJSONArray("files")?.optJSONObject(0)?.optString("id")
+                if (!id.isNullOrBlank()) return id
+                pageToken = response.optString("nextPageToken").ifBlank { null }
+            } finally {
+                connection.disconnect()
             }
-
-            // Delete any duplicate files (keep only the latest)
-            allIds.filter { it != latestId }.forEach { duplicateId ->
-                runCatching {
-                    val deleteConn = openConnection(
-                        url = "https://www.googleapis.com/drive/v3/files/$duplicateId",
-                        accessToken = accessToken,
-                        method = "DELETE"
-                    )
-                    try {
-                        deleteConn.responseCode // trigger the request
-                    } finally {
-                        deleteConn.disconnect()
-                    }
-                }
-            }
-
-            return latestId
-        } finally {
-            connection.disconnect()
-        }
+        } while (pageToken != null)
+        return null
     }
 
     private fun openConnection(

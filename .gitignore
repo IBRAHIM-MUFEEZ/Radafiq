@@ -31,7 +31,11 @@ web-app/serviceAccountKey.json
 diff_*.txt
 gradle_err.txt
 gradle_out.txt
+gradle_compile_out.txt
 prompt.txt
+
+# Local build output copied outside Gradle's build directory
+app/debug/
 
 # Separate unrelated project (Open Design)
 open-design/

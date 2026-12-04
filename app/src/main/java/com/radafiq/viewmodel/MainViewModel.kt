@@ -34,7 +34,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Persists in-progress transaction form state across lock/unlock cycles. */
 data class DraftTransactionState(
@@ -397,8 +398,7 @@ class MainViewModel(
     private var settingsRepository: AppSettingsRepository? = null
     private var securityRepository: AppSecurityRepository? = null
     private val driveBackupRepository = DriveBackupRepository()
-    // BUG-32, BUG-26: Use AtomicInteger for thread-safe concurrent backup operations
-    private val activeDriveOperationCount = AtomicInteger(0)
+    private val driveOperationMutex = Mutex()
     // BUG-45: Use AtomicBoolean for thread-safe concurrent state updates
     @Volatile
     private var hasObservedInitialSnapshot = false
@@ -453,7 +453,6 @@ class MainViewModel(
         // BUG-26: Remove old listeners before clearing to prevent memory leak
         firestoreListeners.forEach { it.remove() }
         firestoreListeners = emptyList()
-        activeDriveOperationCount.set(0)
         hasObservedInitialSnapshot = false
         synchronized(this) {
             snapshotsToSkip = 0
@@ -524,16 +523,15 @@ class MainViewModel(
     }
 
     private suspend fun performAutoBackup(context: Context) {
-        // BUG-32, BUG-26: Thread-safe check for concurrent operations
-        if (activeDriveOperationCount.get() > 0) return
-        val token = CredentialManagerHelper.fetchDriveToken(context) ?: return
-        // Show syncing state in the customers tab
-        _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing...")
-        syncStatusResetJob?.cancel()
+        if (!driveOperationMutex.tryLock()) return
         try {
             // 30-second hard timeout — prevents the backup job from hanging indefinitely
             // when offline or on a weak connection, which was blocking snapshot delivery.
-            kotlinx.coroutines.withTimeout(30_000L) {
+            val uploaded = kotlinx.coroutines.withTimeout(30_000L) {
+                val token = CredentialManagerHelper.fetchDriveToken(context)
+                if (token == null) return@withTimeout false
+                _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing...")
+                syncStatusResetJob?.cancel()
                 val payload = repository.exportBackup(
                     profile = profileRepository?.exportProfileMap() ?: emptyMap(),
                     settings = mapOf(
@@ -545,10 +543,11 @@ class MainViewModel(
                     val json = BackupJsonSerializer.toJson(payload)
                     driveBackupRepository.uploadBackup(token, json).getOrThrow()
                 }
+                true
             }
-            settingsRepository?.setLastDriveBackupTime(currentTimestampLabel())
+            if (!uploaded) return
+            recordDriveBackupCompleted()
             setSyncResult(SyncState.SUCCESS, "Synced successfully.")
-            android.util.Log.d("AutoBackup", "Auto-backup succeeded")
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
             setSyncResult(SyncState.ERROR, "Sync timed out — will retry on next change.")
             android.util.Log.w("AutoBackup", "Auto-backup timed out")
@@ -556,35 +555,31 @@ class MainViewModel(
             setSyncResult(SyncState.ERROR, "No internet connection.")
         } catch (e: java.net.SocketTimeoutException) {
             setSyncResult(SyncState.ERROR, "Connection timed out.")
-        } catch (e: com.google.android.gms.auth.GoogleAuthException) {
-            setSyncResult(SyncState.ERROR, "Google auth expired. Please sign in again.")
-            android.util.Log.w("AutoBackup", "Token fetch failed: ${e.localizedMessage}", e)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            _syncStatus.value = SyncStatus()
+            throw e
         } catch (e: Exception) {
             val msg = e.localizedMessage?.take(60) ?: "Sync failed."
             setSyncResult(SyncState.ERROR, msg)
             android.util.Log.w("AutoBackup", "Auto-backup failed: ${e.localizedMessage}", e)
+        } finally {
+            driveOperationMutex.unlock()
         }
     }
 
-    fun beginDriveOperation(message: String) {
-        // BUG-32, BUG-26: Thread-safe increment
-        activeDriveOperationCount.incrementAndGet()
-        _driveOperationMessage.value = message
+    suspend fun withDriveOperation(message: String, operation: suspend () -> Unit) {
+        driveOperationMutex.withLock {
+            _driveOperationMessage.value = message
+            try {
+                operation()
+            } finally {
+                _driveOperationMessage.value = null
+            }
+        }
     }
 
     fun updateDriveOperationMessage(message: String) {
-        // BUG-32, BUG-26: Thread-safe check
-        if (activeDriveOperationCount.get() > 0) {
-            _driveOperationMessage.value = message
-        }
-    }
-
-    fun finishDriveOperation() {
-        // BUG-32, BUG-26: Thread-safe decrement with atomic operation
-        val newCount = activeDriveOperationCount.decrementAndGet().coerceAtLeast(0)
-        if (newCount == 0) {
-            _driveOperationMessage.value = null
-        }
+        if (_driveOperationMessage.value != null) _driveOperationMessage.value = message
     }
 
     fun recordDriveBackupCompleted() {
@@ -603,17 +598,19 @@ class MainViewModel(
         }
         // BUG-26: Prevent concurrent sync operations
         if (_syncStatus.value.state == SyncState.SYNCING) return
-        // BUG-26: Also block if a drive operation is already in progress
-        if (activeDriveOperationCount.get() > 0) return
         viewModelScope.launch {
+            if (!driveOperationMutex.tryLock()) return@launch
             _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing...")
             syncStatusResetJob?.cancel()
-            val token = CredentialManagerHelper.fetchDriveToken(context)
-            if (token == null) {
-                setSyncResult(SyncState.ERROR, "Not signed in to Google.")
-                return@launch
-            }
             try {
+                val userId = LocalIdentityRepository.userId(context)
+                val token = kotlinx.coroutines.withTimeout(30_000L) {
+                    CredentialManagerHelper.fetchDriveToken(context)
+                }
+                if (token == null) {
+                    setSyncResult(SyncState.ERROR, "To allow Drive access, use Back up to Drive in Settings.")
+                    return@launch
+                }
                 // Export from Firestore (uses await() internally — fine on any dispatcher)
                 val payload = repository.exportBackup(
                     profile = profileRepository?.exportProfileMap() ?: emptyMap(),
@@ -624,21 +621,26 @@ class MainViewModel(
                 )
                 // Upload to Drive on IO (HttpURLConnection — must be off main thread)
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    check(LocalIdentityRepository.userId(context) == userId) { "The signed-in account changed." }
                     val json = BackupJsonSerializer.toJson(payload)
                     driveBackupRepository.uploadBackup(token, json).getOrThrow()
                 }
-                settingsRepository?.setLastDriveBackupTime(currentTimestampLabel())
+                recordDriveBackupCompleted()
                 setSyncResult(SyncState.SUCCESS, "Synced successfully.")
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                setSyncResult(SyncState.ERROR, "Drive authorization timed out.")
             } catch (e: java.net.UnknownHostException) {
                 setSyncResult(SyncState.ERROR, "No internet connection.")
             } catch (e: java.net.SocketTimeoutException) {
                 setSyncResult(SyncState.ERROR, "Connection timed out.")
-            } catch (e: com.google.android.gms.auth.GoogleAuthException) {
-                setSyncResult(SyncState.ERROR, "Google auth expired. Please sign in again.")
-                android.util.Log.w("ManualSync", "Token fetch failed: ${e.localizedMessage}", e)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _syncStatus.value = SyncStatus()
+                throw e
             } catch (e: Exception) {
                 val msg = e.localizedMessage?.take(60) ?: "Sync failed."
                 setSyncResult(SyncState.ERROR, msg)
+            } finally {
+                driveOperationMutex.unlock()
             }
         }
     }

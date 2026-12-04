@@ -1,17 +1,31 @@
 package com.radafiq.ui
 
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.sp
+import com.radafiq.viewmodel.CardTotals
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,26 +43,27 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountBox
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CreditCard
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.NorthEast
 import androidx.compose.material.icons.filled.SouthWest
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.CreditCard
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.PeopleOutline
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -56,24 +71,31 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
-import coil.compose.AsyncImage
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.CardSummary
 import com.radafiq.data.profile.UserProfile
@@ -83,7 +105,6 @@ import com.radafiq.data.settings.AppThemeMode
 import com.radafiq.viewmodel.MainViewModel
 import com.radafiq.viewmodel.PersonSummary
 import java.time.LocalDate
-import java.time.LocalTime
 
 enum class DashboardTab {
     HOME, ACCOUNTS, CUSTOMERS, EMI_SCHEDULE, SETTINGS
@@ -92,16 +113,15 @@ enum class DashboardTab {
 private data class DashboardTabItem(
     val tab: DashboardTab,
     val label: String,
-    val icon: ImageVector? = null,
-    val isProfilePhoto: Boolean = false
+    val icon: ImageVector
 )
 
 private val DashboardTabs = listOf(
-    DashboardTabItem(DashboardTab.HOME, "Home", icon = Icons.Default.Home),
-    DashboardTabItem(DashboardTab.ACCOUNTS, "Accounts", icon = Icons.Default.CreditCard),
-    DashboardTabItem(DashboardTab.CUSTOMERS, "Customers", icon = Icons.Default.AccountBox),
-    DashboardTabItem(DashboardTab.EMI_SCHEDULE, "EMI", icon = Icons.Default.CalendarMonth),
-    DashboardTabItem(DashboardTab.SETTINGS, "Settings", isProfilePhoto = true)
+    DashboardTabItem(DashboardTab.HOME, "Home", Icons.Outlined.Home),
+    DashboardTabItem(DashboardTab.ACCOUNTS, "Accounts", Icons.Outlined.CreditCard),
+    DashboardTabItem(DashboardTab.CUSTOMERS, "Customers", Icons.Outlined.PeopleOutline),
+    DashboardTabItem(DashboardTab.EMI_SCHEDULE, "EMI", Icons.Outlined.CalendarMonth),
+    DashboardTabItem(DashboardTab.SETTINGS, "Settings", Icons.Outlined.Settings)
 )
 
 @Composable
@@ -109,7 +129,6 @@ fun DashboardScreen(
     navController: NavController,
     selectedAccountIds: Set<String>,
     profileName: String,
-    photoUrl: String,
     vm: MainViewModel = viewModel(),
     settingsState: AppSettingsState,
     profile: UserProfile?,
@@ -137,101 +156,82 @@ fun DashboardScreen(
     onOpenAccount: (String) -> Unit = {}
 ) {
     var currentScreen by rememberSaveable { mutableStateOf(DashboardTab.HOME) }
+    val tabState = rememberSaveableStateHolder()
 
     RadafiqBackground {
         Scaffold(
             containerColor = Color.Transparent,
-            floatingActionButton = {
-                if (currentScreen == DashboardTab.CUSTOMERS) {
-                    ExtendedFloatingActionButton(
-                        onClick = { navController.navigate("addTransaction") },
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        icon = { Icon(Icons.Default.Add, contentDescription = "Add Customer") },
-                        text = { Text("Add Customer") }
-                    )
-                }
-            },
             bottomBar = {
                 DashboardBottomBar(
                     currentScreen = currentScreen,
-                    onTabSelected = { currentScreen = it },
-                    photoUrl = photoUrl,
-                    profileName = profileName
+                    onTabSelected = { currentScreen = it }
                 )
             }
         ) { padding ->
-            val tabIndex = DashboardTabs.indexOfFirst { it.tab == currentScreen }
             AnimatedContent(
-                targetState = currentScreen to tabIndex,
+                targetState = currentScreen,
                 transitionSpec = {
-                    val (_, targetIdx) = targetState
-                    val (_, initialIdx) = initialState
-                    val forward = targetIdx > initialIdx
-                    (slideInHorizontally(
-                        animationSpec = tween(300, easing = FastOutSlowInEasing),
-                        initialOffsetX = { if (forward) it else -it }
-                    ) + fadeIn(tween(300))) togetherWith
-                    (slideOutHorizontally(
-                        animationSpec = tween(250, easing = FastOutSlowInEasing),
-                        targetOffsetX = { if (forward) -it else it }
-                    ) + fadeOut(tween(200)))
+                    fadeIn(tween(durationMillis = 180, delayMillis = 45)) togetherWith fadeOut(tween(105))
                 },
                 label = "dashboard_tab"
-            ) { (tab, _) ->
-            when (tab) {
-                DashboardTab.HOME -> HomeScreen(
-                    vm = vm,
-                    profileName = profileName,
-                    photoUrl = photoUrl,
-                    modifier = Modifier.padding(padding)
-                )
+            ) { tab ->
+                tabState.SaveableStateProvider(tab.name) {
+                    when (tab) {
+                        DashboardTab.HOME -> HomeScreen(
+                            vm = vm,
+                            profileName = profileName,
+                            onAddCustomer = { navController.navigate("addTransaction") },
+                            onOpenAccounts = { currentScreen = DashboardTab.ACCOUNTS },
+                            modifier = Modifier.padding(padding)
+                        )
 
-                DashboardTab.ACCOUNTS -> AccountsScreen(
-                    vm = vm,
-                    modifier = Modifier.padding(padding),
-                    onOpenAccount = onOpenAccount
-                )
+                        DashboardTab.ACCOUNTS -> AccountsScreen(
+                            vm = vm,
+                            modifier = Modifier.padding(padding),
+                            onOpenAccount = onOpenAccount
+                        )
 
-                DashboardTab.CUSTOMERS -> CustomersScreen(
-                    selectedAccountIds = selectedAccountIds,
-                    vm = vm,
-                    modifier = Modifier.padding(padding),
-                    onOpenCustomer = onOpenCustomer
-                )
+                        DashboardTab.CUSTOMERS -> CustomersScreen(
+                            selectedAccountIds = selectedAccountIds,
+                            vm = vm,
+                            modifier = Modifier.padding(padding),
+                            onOpenCustomer = onOpenCustomer,
+                            onAddCustomer = { navController.navigate("addTransaction") }
+                        )
 
-                DashboardTab.EMI_SCHEDULE -> EmiScheduleScreen(
-                    vm = vm,
-                    modifier = Modifier.padding(padding)
-                )
+                        DashboardTab.EMI_SCHEDULE -> EmiScheduleScreen(
+                            vm = vm,
+                            modifier = Modifier.padding(padding)
+                        )
 
-                DashboardTab.SETTINGS -> SettingsContent(
-                    settingsState = settingsState,
-                    profile = profile,
-                    securityState = securityState,
-                    lockedAccountIds = lockedAccountIds,
-                    backupStatusMessage = backupStatusMessage,
-                    isBackupOperationInProgress = isBackupOperationInProgress,
-                    lastDriveBackupTime = lastDriveBackupTime,
-                    lastDriveRestoreTime = lastDriveRestoreTime,
-                    onThemeModeSelected = onThemeModeSelected,
-                    onAccountSelectionChanged = onAccountSelectionChanged,
-                    onLockEnabledChanged = onLockEnabledChanged,
-                    onBiometricEnabledChanged = onBiometricEnabledChanged,
-                    onEditProfile = onEditProfile,
-                    onOpenSecuritySetup = onOpenSecuritySetup,
-                    onBackupToDrive = onBackupToDrive,
-                    onRestoreFromDrive = onRestoreFromDrive,
-                    onDriveBackup = onDriveBackup,
-                    onDriveRestore = onDriveRestore,
-                    isDriveOperationInProgress = isDriveOperationInProgress,
-                    driveBackupStatusMessage = driveBackupStatusMessage,
-                    onLogout = onLogout,
-                    onLock = onLock,
-                    modifier = Modifier.padding(padding)
-                )
+                        DashboardTab.SETTINGS -> SettingsContent(
+                            settingsState = settingsState,
+                            profile = profile,
+                            securityState = securityState,
+                            lockedAccountIds = lockedAccountIds,
+                            backupStatusMessage = backupStatusMessage,
+                            isBackupOperationInProgress = isBackupOperationInProgress,
+                            lastDriveBackupTime = lastDriveBackupTime,
+                            lastDriveRestoreTime = lastDriveRestoreTime,
+                            onThemeModeSelected = onThemeModeSelected,
+                            onAccountSelectionChanged = onAccountSelectionChanged,
+                            onLockEnabledChanged = onLockEnabledChanged,
+                            onBiometricEnabledChanged = onBiometricEnabledChanged,
+                            onEditProfile = onEditProfile,
+                            onOpenSecuritySetup = onOpenSecuritySetup,
+                            onBackupToDrive = onBackupToDrive,
+                            onRestoreFromDrive = onRestoreFromDrive,
+                            onDriveBackup = onDriveBackup,
+                            onDriveRestore = onDriveRestore,
+                            isDriveOperationInProgress = isDriveOperationInProgress,
+                            driveBackupStatusMessage = driveBackupStatusMessage,
+                            onLogout = onLogout,
+                            onLock = onLock,
+                            modifier = Modifier.padding(padding)
+                        )
+                    }
+                }
             }
-            } // end AnimatedContent
         }
     }
 }
@@ -239,124 +239,72 @@ fun DashboardScreen(
 @Composable
 private fun DashboardBottomBar(
     currentScreen: DashboardTab,
-    onTabSelected: (DashboardTab) -> Unit,
-    photoUrl: String,
-    profileName: String
+    onTabSelected: (DashboardTab) -> Unit
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-    val bgColor = if (useDarkTheme) Color(0xFF1A1A24) else Color.White
-
-    val resolvedProfileName = profileName.trim().ifBlank { "You" }
-    val initials = remember(resolvedProfileName) {
-        resolvedProfileName
-            .split(Regex("\\s+"))
-            .filter { it.isNotBlank() }
-            .take(2)
-            .joinToString(separator = "") { it.first().uppercaseChar().toString() }
-            .ifBlank { "RA" }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(bgColor)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            DashboardTabs.forEach { item ->
-                val selected = currentScreen == item.tab
-                val containerColor by animateColorAsState(
-                    targetValue = if (selected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        Color.Transparent
-                    },
-                    label = "tab-bg"
-                )
-                val contentColor by animateColorAsState(
-                    targetValue = if (selected) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    label = "tab-fg"
-                )
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(containerColor)
-                        .bounceClick { onTabSelected(item.tab) }
-                        .padding(vertical = 10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    if (item.isProfilePhoto) {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.background) {
+        Column {
+            HorizontalDivider(color = colors.outlineVariant)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                DashboardTabs.forEach { item ->
+                    val selected = item.tab == currentScreen
+                    val tint by animateColorAsState(
+                        if (selected) colors.primary else colors.onSurfaceVariant,
+                        label = "tab color"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 62.dp)
+                            .clip(MaterialTheme.shapes.medium)
+                            .selectable(selected, role = Role.Tab, onClick = { onTabSelected(item.tab) })
+                            .padding(horizontal = 2.dp, vertical = 7.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                                .size(width = 34.dp, height = 28.dp)
+                                .background(
+                                    color = if (selected) colors.primary else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp)
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (photoUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = photoUrl,
-                                    contentDescription = "Profile",
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .clip(CircleShape),
-                                    contentScale = ContentScale.Crop
-                                )
-                            } else {
-                                Text(
-                                    text = initials,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
+                            Icon(item.icon, null, tint = if (selected) colors.onPrimary else tint, modifier = Modifier.size(19.dp))
                         }
-                    } else {
-                        Icon(
-                            imageVector = item.icon!!,
-                            contentDescription = item.label,
-                            tint = contentColor,
-                            modifier = Modifier.size(20.dp)
+                        Text(
+                            item.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Text(
-                        text = item.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = contentColor,
-                        maxLines = 1
-                    )
                 }
             }
         }
     }
 }
 
-
 @Composable
 fun HomeScreen(
     vm: MainViewModel,
     profileName: String,
-    photoUrl: String,
+    onAddCustomer: () -> Unit,
+    onOpenAccounts: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val aggregates by vm.aggregates.collectAsState()
     val driveOperationMessage by vm.driveOperationMessage.collectAsState()
 
-    val useDarkTheme = LocalRadafiqDarkTheme.current
     val visibleCards = aggregates.visibleCards
     val cardTotals = aggregates.cardTotals
     val customerAgg = aggregates.customerAgg
@@ -380,7 +328,7 @@ fun HomeScreen(
         modifier = modifier
             .fillMaxSize()
             .radafiqScrollBackground(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 26.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         item {
@@ -397,40 +345,20 @@ fun HomeScreen(
         }
 
         item {
-            HeroPanel(
-                title = "Outstanding Balance",
-                amountValue = cardTotals.balance,
-                subtitle = "${visibleCards.size} active account(s) currently contributing to your ledger flow."
-            )
+            HomeBalanceSheet(cardTotals, visibleCards.size)
         }
 
         item {
-            FlowCard(
-                accentColor = MaterialTheme.colorScheme.primary,
-                verticalPadding = 8.dp
+            OutlinedButton(
+                onClick = onAddCustomer,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
             ) {
-                Column {
-                    MetricPill(
-                        label = "Total Used",
-                        amountValue = cardTotals.used,
-                        color = warningColor(),
-                        modifier = Modifier.fillMaxWidth(),
-                        compact = true
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    HorizontalDivider(
-                        thickness = 2.dp,
-                        color = if (useDarkTheme) Color.White else Color(0xFF6B7280)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    MetricPill(
-                        label = "Total Paid",
-                        amountValue = cardTotals.paid,
-                        color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.fillMaxWidth(),
-                        compact = true
-                    )
-                }
+                Icon(Icons.Default.Add, null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(9.dp))
+                Text("Add customer", modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, modifier = Modifier.size(17.dp))
             }
         }
 
@@ -442,8 +370,9 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Account Activity",
-                        style = MaterialTheme.typography.titleLarge,
+                        text = "Account activity",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f).semantics { heading() },
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Box {
@@ -495,28 +424,15 @@ fun HomeScreen(
                         }
                     }
                 }
-                Text(
-                    text = "Live summary of your accounts and person balances.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
             }
         }
 
         if (activityCards.isEmpty() && activityPersons.isEmpty()) {
             item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(280.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    EmptyState(
-                        title = "No activity yet",
-                        subtitle = "As customers and payments are recorded, the adapted activity cards will appear here."
-                    )
-                }
+                EmptyState(
+                    title = "No activity yet",
+                    subtitle = "Recorded transactions and payments will appear here."
+                )
             }
         } else {
             items(activityCards.sortedByDescending { it.payable }.take(6), key = { it.id }) { card ->
@@ -537,11 +453,11 @@ fun HomeScreen(
             if (activityCards.size > 6) {
                 item {
                     androidx.compose.material3.TextButton(
-                        onClick = { /* no-op: user can switch to Accounts tab */ },
+                        onClick = onOpenAccounts,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Showing 6 of ${activityCards.size} accounts — open Accounts tab to see all",
+                            text = "View all ${activityCards.size} accounts",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -554,11 +470,11 @@ fun HomeScreen(
             if (activityPersons.size > 6) {
                 item {
                     androidx.compose.material3.TextButton(
-                        onClick = { },
+                        onClick = onOpenAccounts,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Showing 6 of ${activityPersons.size} persons — open Accounts tab to see all",
+                            text = "View all ${activityPersons.size} people",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -572,7 +488,7 @@ fun HomeScreen(
             item {
                 Text(
                     text = "Savings",
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(top = 4.dp)
                 )
@@ -680,34 +596,97 @@ private fun DriveOperationCard(message: String) {
 }
 
 @Composable
-private fun HomeGreetingHeader(
-    profileName: String
-) {
-    val greeting = remember {
-        when (LocalTime.now().hour) {
-            in 0..11 -> "Good Morning,"
-            in 12..16 -> "Good Afternoon,"
-            else -> "Good Evening,"
+private fun HomeGreetingHeader(profileName: String) {
+    val context = LocalContext.current
+    var homeTime by remember { mutableStateOf(LocalDateTime.now()) }
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                homeTime = LocalDateTime.now()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        homeTime = LocalDateTime.now()
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
+    val greeting = when (homeTime.hour) {
+        in 0..11 -> "Good morning"
+        in 12..16 -> "Good afternoon"
+        else -> "Good evening"
+    }
+    val name = profileName.trim()
+    val date = homeTime.toLocalDate()
+    val dateLabel = remember(date) { date.format(DateTimeFormatter.ofPattern("EEE, d MMM")) }
+    val colors = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            RadafiqLogo()
+            Text("Radafiq", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Text(dateLabel, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        }
+        HorizontalDivider(color = colors.outlineVariant)
+        PageHeader(title = greeting, subtitle = name)
+    }
+}
+
+@Composable
+private fun HomeBalanceSheet(totals: CardTotals, accountCount: Int) {
+    val colors = MaterialTheme.colorScheme
+    val detailColor = Color(0xFFCBCBCB)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = if (LocalRadafiqDarkTheme.current) Color(0xFF181818) else Color(0xFF151515),
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, if (LocalRadafiqDarkTheme.current) colors.outlineVariant else Color.Transparent)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 22.dp, vertical = 21.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("Outstanding balance", style = MaterialTheme.typography.labelLarge, color = detailColor)
+                AnimatedMoney(
+                    value = totals.balance,
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontSize = 43.sp, lineHeight = 48.sp, letterSpacing = (-2).sp
+                    ),
+                    color = Color.White,
+                    maxLines = 2,
+                    animateChanges = true
+                )
+                Text(
+                    if (accountCount == 1) "1 active account" else "$accountCount active accounts",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = detailColor
+                )
+            }
+            HorizontalDivider(color = Color(0xFF565656))
+            ResponsiveTwoPane(
+                breakpoint = 270.dp,
+                spacing = 16.dp,
+                first = { BalanceSheetAmount("Total used", totals.used, detailColor, it) },
+                second = { BalanceSheetAmount("Total paid", totals.paid, detailColor, it) }
+            )
         }
     }
-    val resolvedProfileName = profileName.trim().ifBlank { "Your Profile" }
+}
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column {
-            Text(
-                text = greeting,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = resolvedProfileName,
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-        }
+@Composable
+private fun BalanceSheetAmount(label: String, amount: Double, detailColor: Color, modifier: Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = detailColor)
+        Text(formatMoney(amount), style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
     }
 }
 
@@ -721,6 +700,13 @@ private fun HomeActivityCard(
 ) {
     val isOutgoing = card.accountKind == AccountKind.CREDIT_CARD
     val accentColor = if (isOutgoing) warningColor() else MaterialTheme.colorScheme.secondary
+    val darkTheme = LocalRadafiqDarkTheme.current
+    val arrowColor = when {
+        isOutgoing && darkTheme -> Color(0xFFFF8A80)
+        isOutgoing -> Color(0xFFB42318)
+        darkTheme -> Color(0xFF78DCA4)
+        else -> Color(0xFF067647)
+    }
     val supportingText = buildString {
         append(card.accountKind.label)
         if (card.dueDate.isNotBlank()) {
@@ -749,7 +735,7 @@ private fun HomeActivityCard(
                     Icon(
                         imageVector = if (isOutgoing) Icons.Default.NorthEast else Icons.Default.SouthWest,
                         contentDescription = if (isOutgoing) "Outgoing transaction" else "Incoming transaction",
-                        tint = accentColor
+                        tint = arrowColor
                     )
                 }
 
@@ -1050,81 +1036,77 @@ fun EmiScheduleScreen(
         modifier = modifier
             .fillMaxSize()
             .radafiqScrollBackground()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 120.dp),
+            .padding(horizontal = 20.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
             PageHeader(
-                title = "EMI Schedule",
-                subtitle = "Amortization view of all active EMI plans across customers.",
-                trailing = {}
+                title = "EMI schedule",
+                subtitle = if (groupedByPlan.size == 1) "1 installment plan" else "${groupedByPlan.size} installment plans"
             )
         }
 
         if (allRows.isEmpty()) {
             item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(360.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    EmptyState(
-                        title = "No EMI plans yet",
-                        subtitle = "When a customer has an EMI transaction added, the full schedule appears here."
-                    )
-                }
+                EmptyState(
+                    title = "No installment plans",
+                    subtitle = "Payments will be scheduled here when you add an EMI transaction."
+                )
             }
             return@LazyColumn
         }
 
-        // Summary strip
         item {
-            FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min)
+            val colors = MaterialTheme.colorScheme
+            val nextDue = allRows.asSequence()
+                .filter { !it.isPast && !it.isSettled }
+                .map { it.dueDate }
+                .filter { it.isNotBlank() }
+                .minOrNull()
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.surfaceContainerLow,
+                shape = MaterialTheme.shapes.extraLarge,
+                border = BorderStroke(1.dp, colors.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier.padding(19.dp),
+                    verticalArrangement = Arrangement.spacedBy(13.dp)
                 ) {
-                    MetricPill(
-                        label = "Upcoming",
-                        amountValue = totalUpcoming,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(1f),
-                        transparentBackground = true
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LedgerIconTile(Icons.Outlined.CalendarMonth)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Upcoming payments", style = MaterialTheme.typography.labelLarge)
+                            if (nextDue != null) {
+                                Text(
+                                    "Next due ${formatDisplayDate(nextDue)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    AnimatedMoney(
+                        totalUpcoming, style = MaterialTheme.typography.displaySmall,
+                        maxLines = 2
                     )
-                    VerticalDivider(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .padding(vertical = 10.dp),
-                        thickness = 1.dp,
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                    )
-                    MetricPill(
-                        label = "Pending",
-                        amountValue = totalPending,
-                        color = warningColor(),
-                        modifier = Modifier.weight(1f),
-                        transparentBackground = true
-                    )
-                    VerticalDivider(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .padding(vertical = 10.dp),
-                        thickness = 1.dp,
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-                    )
-                    MetricPill(
-                        label = "Settled",
-                        amountValue = totalPaid,
-                        color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.weight(1f),
-                        transparentBackground = true
+                    HorizontalDivider(color = colors.outlineVariant)
+                    ResponsiveTwoPane(
+                        breakpoint = 260.dp,
+                        spacing = 16.dp,
+                        first = { BalanceSheetAmount("Overdue", totalPending, colors.onSurfaceVariant, it) },
+                        second = { BalanceSheetAmount("Settled", totalPaid, colors.onSurfaceVariant, it) }
                     )
                 }
             }
         }
+
+        item { LedgerSectionHeading("Payment plans") }
 
         // One amortization card per EMI group
         groupedByPlan.forEachIndexed { index, (_, rows) ->
@@ -1177,8 +1159,17 @@ private fun EmiAmortizationCard(
     val settledCount = rows.count { it.isSettled }
     val totalCount = rows.size
     val progress = if (totalCount > 0) settledCount.toFloat() / totalCount.toFloat() else 0f
+    val allSettled = totalCount > 0 && settledCount == totalCount
+    val cardAlpha by animateFloatAsState(
+        targetValue = if (allSettled) 0.45f else 1f,
+        animationSpec = tween(durationMillis = 400),
+        label = "emiCardAlpha"
+    )
 
-    FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
+    FlowCard(
+        accentColor = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.graphicsLayer { alpha = cardAlpha }
+    ) {
         // Header
         androidx.compose.foundation.layout.Column(
             modifier = Modifier
@@ -1191,13 +1182,27 @@ private fun EmiAmortizationCard(
                 verticalAlignment = Alignment.Top
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = planName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+        Text(
+            text = planName,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textDecoration = if (allSettled) TextDecoration.LineThrough else TextDecoration.None
+        )
+        if (allSettled) {
+            Text(
+                text = "✓ Fully Paid",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
                     Text(
                         text = customerName,
                         style = MaterialTheme.typography.bodySmall,
@@ -1402,6 +1407,7 @@ private fun EmiTableHeader() {
 
 @Composable
 private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
+    val confirmation = rememberOperationConfirmation()
     val statusColor = when {
         row.isSettled -> MaterialTheme.colorScheme.secondary
         row.isCurrent -> warningColor()
@@ -1502,9 +1508,13 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
                     .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.40f))
                     .clickable {
-                        val newSettled = !row.isSettled
-                        row.transactionIds.forEach { id ->
-                            vm.toggleTransactionSettled(id, newSettled)
+                        val markPaid = !row.isSettled
+                        confirmation.request(
+                            if (markPaid) "Mark installment as paid?" else "Mark installment as unpaid?",
+                            "This updates all entries for installment ${row.emiIndex} of ${row.planName}.",
+                            if (markPaid) "Mark paid" else "Mark unpaid"
+                        ) {
+                            row.transactionIds.forEach { id -> vm.toggleTransactionSettled(id, markPaid) }
                         }
                     }
                     .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1517,8 +1527,14 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
         EmiDueDatePickerDialog(
             initialDateIso = initialDate,
             onDateSelected = { iso ->
-                vm.updateEmiDueDate(row.transactionIds, iso)
-                showDueDatePicker = false
+                confirmation.request(
+                    "Change installment due date?",
+                    "Installment ${row.emiIndex} of ${row.planName} will be due on ${formatDisplayDate(iso)}.",
+                    "Change due date"
+                ) {
+                    vm.updateEmiDueDate(row.transactionIds, iso)
+                    showDueDatePicker = false
+                }
             },
             onDismiss = { showDueDatePicker = false }
         )

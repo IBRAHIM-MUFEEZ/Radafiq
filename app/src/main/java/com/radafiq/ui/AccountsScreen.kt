@@ -1,5 +1,13 @@
 package com.radafiq.ui
 
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.outlined.AccountBalance
+import androidx.compose.material.icons.outlined.CreditCard
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,8 +35,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -67,149 +73,112 @@ fun AccountsScreen(
     val personCards = aggregates.customerAgg.personSummaries
     val savingsCustomers = aggregates.savingsCustomers
 
+    val activeCount = creditCards.size + bankAccounts.size
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .radafiqScrollBackground()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 120.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .radafiqScrollBackground(),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
             PageHeader(
                 title = "Accounts",
-                subtitle = "Monitor banks, credit cards, dues, and usage.",
-                trailing = {}
+                subtitle = if (activeCount == 1) "1 active bank or card account" else "$activeCount active bank or card accounts",
+                modifier = Modifier.padding(bottom = 12.dp)
             )
         }
 
-        if (visibleCards.isEmpty()) {
+        if (visibleCards.isEmpty() && personCards.isEmpty() && savingsCustomers.isEmpty()) {
             item {
-                Box(modifier = Modifier.height(420.dp)) {
-                    EmptyState(
-                        title = "No linked totals yet",
-                        subtitle = "Customer transactions will appear here automatically."
-                    )
-                }
+                EmptyState(
+                    title = "No account activity",
+                    subtitle = "Accounts will appear here when you record customer transactions."
+                )
             }
-        } else {
-            item { AccountSectionTitle("Credit Cards") }
+        }
 
-            if (creditCards.isEmpty()) {
-                item {
-                    Text(
-                        text = "No credit card totals yet.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                items(creditCards, key = { it.id }) { card ->
-                    AccountListRow(card = card, onClick = { onOpenAccount(card.id) })
-                }
+        if (creditCards.isNotEmpty()) {
+            item { LedgerSectionHeading("Credit cards", creditCards.size.toString()) }
+            items(creditCards, key = { it.id }) { card ->
+                AccountListRow(card = card, onClick = { onOpenAccount(card.id) })
             }
-
-            item {
-                Spacer(modifier = Modifier.height(4.dp))
-                AccountSectionTitle("Bank Accounts")
+        }
+        if (bankAccounts.isNotEmpty()) {
+            item { LedgerSectionHeading("Bank accounts", bankAccounts.size.toString()) }
+            items(bankAccounts, key = { it.id }) { card ->
+                AccountListRow(card = card, onClick = { onOpenAccount(card.id) })
             }
-
-            if (bankAccounts.isEmpty()) {
-                item {
-                    Text(
-                        text = "No bank account totals yet.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                items(bankAccounts, key = { it.id }) { card ->
-                    AccountListRow(card = card, onClick = { onOpenAccount(card.id) })
-                }
+        }
+        if (personCards.isNotEmpty()) {
+            item { LedgerSectionHeading("People", personCards.size.toString()) }
+            items(personCards, key = { "person_${it.personId}" }) { entry ->
+                PersonAccountRow(name = entry.personName, usedAmount = entry.totalUsed, dueAmount = entry.totalDue)
             }
-
-            if (personCards.isNotEmpty()) {
-                item {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    AccountSectionTitle("Persons")
-                }
-                items(personCards, key = { "person_${it.personId}" }) { entry ->
-                    PersonAccountRow(name = entry.personName, usedAmount = entry.totalUsed, dueAmount = entry.totalDue)
-                }
-            }
-
-            // Savings section — customers who have a positive savings balance
-            if (savingsCustomers.isNotEmpty()) {
-                item {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    AccountSectionTitle("Savings")
-                }
-                items(savingsCustomers, key = { "savings_${it.id}" }) { c ->
-                    SavingsAccountRow(customer = c)
-                }
+        }
+        if (savingsCustomers.isNotEmpty()) {
+            item { LedgerSectionHeading("Savings", savingsCustomers.size.toString()) }
+            items(savingsCustomers, key = { "savings_${it.id}" }) { customer ->
+                SavingsAccountRow(customer = customer)
             }
         }
     }
 }
 
 @Composable
-fun AccountListRow(
-    card: CardSummary,
-    onClick: () -> Unit
-) {
-    var showBalance by remember { mutableStateOf(true) }
-    FlowCard(
-        accentColor = accountAccent(card.accountKind),
-        modifier = Modifier.bounceClick(onClick = onClick)
-    ) {
+fun AccountListRow(card: CardSummary, onClick: () -> Unit) {
+    var showBalance by rememberSaveable { mutableStateOf(true) }
+    val colors = MaterialTheme.colorScheme
+    val icon = if (card.accountKind == AccountKind.CREDIT_CARD) Icons.Outlined.CreditCard else Icons.Outlined.AccountBalance
+    Column {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 69.dp)
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = card.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = card.accountKind.label,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
+            LedgerIconTile(icon)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(card.name, style = MaterialTheme.typography.titleMedium)
+                Text(card.accountKind.label, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
             Column(
-                horizontalAlignment = Alignment.End,
-                modifier = Modifier.clickable { showBalance = !showBalance }
+                modifier = Modifier
+                    .widthIn(min = 72.dp, max = 152.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (showBalance) "Show total used" else "Show balance",
+                        onClick = { showBalance = !showBalance }
+                    )
+                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                horizontalAlignment = Alignment.End
             ) {
                 AnimatedMoney(
                     value = if (showBalance) card.payable else card.bill,
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (showBalance && card.payable > 0.0) warningColor() else accountAccent(card.accountKind),
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
                     animationKey = showBalance
                 )
                 Text(
-                    text = if (showBalance) "Balance" else "Total used",
+                    if (showBalance) "Balance" else "Total used",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = colors.onSurfaceVariant
                 )
             }
+            Icon(
+                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = colors.onSurfaceVariant
+            )
         }
+        HorizontalDivider(color = colors.outlineVariant)
     }
-}
-
-@Composable
-fun AccountSectionTitle(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
-    )
 }
 
 @Composable
@@ -442,6 +411,7 @@ fun CreditCardPaidDialog(
     onSave: (String) -> Unit
 ) {
     var paidAmount by remember(card.id) { mutableStateOf("") }
+    val confirmation = rememberOperationConfirmation()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -473,7 +443,14 @@ fun CreditCardPaidDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(paidAmount) },
+                onClick = {
+                    val amount = paidAmount
+                    confirmation.request(
+                        "Record card payment?",
+                        "Record ${formatMoney(amount.toDouble())} as a payment for ${card.name}.",
+                        "Record payment"
+                    ) { onSave(amount) }
+                },
                 enabled = (paidAmount.toDoubleOrNull() ?: 0.0) > 0.0
             ) {
                 Text("Save")
@@ -638,6 +615,7 @@ fun CreditCardDueDialog(
     onDismiss: () -> Unit,
     onSave: (amount: String, dueDate: String, remindersEnabled: Boolean, reminderEmail: String, reminderWhatsApp: String) -> Unit
 ) {
+    val confirmation = rememberOperationConfirmation()
     var dueAmount by remember(card.id, card.dueAmount) {
         mutableStateOf(card.dueAmount.takeIf { it > 0.0 }?.toString().orEmpty())
     }
@@ -739,13 +717,19 @@ fun CreditCardDueDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    onSave(
-                        dueAmount,
-                        dueDate,
-                        remindersEnabled,
-                        reminderEmail,
-                        reminderWhatsApp
-                    )
+                    confirmation.request(
+                        "Save card due details?",
+                        "This updates the amount, due date, and reminder settings for ${card.name}.",
+                        "Save details"
+                    ) {
+                        onSave(
+                            dueAmount,
+                            dueDate,
+                            remindersEnabled,
+                            reminderEmail,
+                            reminderWhatsApp
+                        )
+                    }
                 },
                 // FIX-19: Validate date format — must parse as a valid LocalDate
                 enabled = dueAmount.toDoubleOrNull() != null &&
@@ -807,31 +791,7 @@ fun AccountDetailScreen(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = card.name,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = card.accountKind.label,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Back")
-                        }
-                    },
-                    actions = {},
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
-                )
+                LedgerBackBar(title = card.name, subtitle = card.accountKind.label, onBack = onBack)
             }
         ) { padding ->
             LazyColumn(

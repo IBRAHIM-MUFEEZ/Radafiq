@@ -1,10 +1,10 @@
+import com.android.build.api.variant.HasUnitTestBuilder
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services)
 }
-
-import java.io.File
 
 android {
     namespace = "com.radafiq"
@@ -74,6 +74,12 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -81,20 +87,36 @@ android {
     }
 }
 
-val pythonPath = "C:\\Python314\\python.exe"
+// AGP 9.5.1 Compose Preview (Layoutlib) requires unit tests enabled on all variants.
+androidComponents {
+    beforeVariants { variant ->
+        (variant as? HasUnitTestBuilder)?.enableUnitTest = true
+    }
+}
 
-tasks.whenTaskAdded {
-    if (name.endsWith("NativeLibs")) {
+val pythonPath = "C:\\Python314\\python.exe"
+val projectDirFile = rootProject.projectDir
+
+// ELF 16 KB page-size patching for native libraries.
+// Only serializable values are captured by the doLast actions below so the
+// build stays compatible with Gradle's configuration cache.
+tasks.configureEach {
+    val taskName = name
+    val buildDirProvider = layout.buildDirectory
+    val pythonExecutable = pythonPath
+    val rootDir = projectDirFile
+
+    if (taskName.startsWith("merge") && taskName.endsWith("NativeLibs")) {
+        val variantName = taskName.removePrefix("merge").removeSuffix("NativeLibs")
+            .replaceFirstChar { it.lowercaseChar() }
         doLast {
-            val variantName = name.removePrefix("merge").removeSuffix("NativeLibs")
-                .replaceFirstChar { it.lowercaseChar() }
-            val buildDir = layout.buildDirectory.get().asFile
-            val mergedDir = File(buildDir, "intermediates/merged_native_libs/$variantName/$name/out/lib")
+            val mergedDir = buildDirProvider.get().asFile
+                .resolve("intermediates/merged_native_libs/$variantName/$taskName/out/lib")
             if (mergedDir.exists()) {
                 logger.lifecycle("Patching ELF alignment for 16 KB pages in $mergedDir")
-                val cmd = listOf(pythonPath, "scripts/patch_elf_16kb.py", mergedDir.absolutePath)
+                val cmd = listOf(pythonExecutable, "scripts/patch_elf_16kb.py", mergedDir.absolutePath)
                 val proc = ProcessBuilder(cmd)
-                    .directory(rootProject.projectDir)
+                    .directory(rootDir)
                     .redirectErrorStream(true)
                     .start()
                 val output = proc.inputStream.reader().readText()
@@ -106,20 +128,18 @@ tasks.whenTaskAdded {
             }
         }
     }
-}
 
-tasks.whenTaskAdded {
-    if (name.startsWith("strip") && name.endsWith("DebugSymbols")) {
+    if (taskName.startsWith("strip") && taskName.endsWith("DebugSymbols")) {
+        val variantName = taskName.removePrefix("strip").removeSuffix("DebugSymbols")
+            .replaceFirstChar { it.lowercaseChar() }
         doLast {
-            val variantName = name.removePrefix("strip").removeSuffix("DebugSymbols")
-                .replaceFirstChar { it.lowercaseChar() }
-            val buildDir = layout.buildDirectory.get().asFile
-            val strippedDir = File(buildDir, "intermediates/stripped_native_libs/$variantName/$name/out/lib")
+            val strippedDir = buildDirProvider.get().asFile
+                .resolve("intermediates/stripped_native_libs/$variantName/$taskName/out/lib")
             if (strippedDir.exists()) {
                 logger.lifecycle("Patching ELF alignment for 16 KB pages in stripped libs: $strippedDir")
-                val cmd = listOf(pythonPath, "scripts/patch_elf_16kb.py", strippedDir.absolutePath)
+                val cmd = listOf(pythonExecutable, "scripts/patch_elf_16kb.py", strippedDir.absolutePath)
                 val proc = ProcessBuilder(cmd)
-                    .directory(rootProject.projectDir)
+                    .directory(rootDir)
                     .redirectErrorStream(true)
                     .start()
                 val output = proc.inputStream.reader().readText()
@@ -178,14 +198,15 @@ dependencies {
     implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
-    // Drive token acquisition (kept for Drive backup/restore; @Suppress("DEPRECATION") applied)
-    implementation("com.google.android.gms:play-services-auth-base:18.0.10")
+    // Google Drive consent and access tokens.
+    implementation("com.google.android.gms:play-services-auth:21.1.1")
 
     // Profile photo loading — FIX-22: Updated Coil
     implementation("io.coil-kt:coil-compose:2.7.0")
 
     // dotLottie animation
-    implementation("com.github.LottieFiles:dotlottie-android:0.5.0")
+    // Updated to 0.18.0: ships 16KB-aligned .so files, removes libc++_shared.so and libjnidispatch.so
+    implementation("com.github.LottieFiles:dotlottie-android:0.18.0")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
@@ -194,4 +215,9 @@ dependencies {
 
     // Debug
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // Tests
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.espresso.core)
 }

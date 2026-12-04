@@ -24,6 +24,7 @@ fun AddPaymentScreen(
     onNavigateBack: () -> Unit = {}
 ) {
     val vm: MainViewModel = viewModel()
+    val confirmation = rememberOperationConfirmation()
     val availableKinds = remember(selectedAccountIds) {
         IndianAccountCatalog.availableKinds(selectedAccountIds)
     }
@@ -65,19 +66,7 @@ fun AddPaymentScreen(
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.12f),
             topBar = {
-                TopAppBar(
-                    title = { Text("Add Payment") },
-                    navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                    actions = {},
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.12f),
-                        titleContentColor = MaterialTheme.colorScheme.onBackground
-                    )
-                )
+                LedgerBackBar(title = "Add payment", onBack = onNavigateBack)
             }
         ) { paddingValues ->
 
@@ -86,7 +75,7 @@ fun AddPaymentScreen(
                     .fillMaxSize()
                     .padding(paddingValues)
                     .verticalScroll(rememberScrollState())
-                    .padding(16.dp)
+                    .padding(20.dp)
             ) {
                 PageHeader(
                     title = "Record payment",
@@ -154,14 +143,22 @@ fun AddPaymentScreen(
                             onClick = {
                                 val safeDate = runCatching { LocalDate.parse(paymentDate) }
                                     .getOrDefault(LocalDate.now()).toString()
-                                vm.addPayment(
-                                    accountId = selectedAccount.id,
-                                    accountName = selectedAccount.name,
-                                    accountKind = selectedKind,
-                                    amount = amount,
-                                    date = safeDate
-                                )
-                                onNavigateBack()
+                                val paymentAmount = amount
+                                val paymentKind = selectedKind
+                                confirmation.request(
+                                    "Record payment?",
+                                    "Record ${formatMoney(paymentAmount.toDouble())} for ${selectedAccount.name} on ${formatDisplayDate(safeDate)}.",
+                                    "Record payment"
+                                ) {
+                                    vm.addPayment(
+                                        accountId = selectedAccount.id,
+                                        accountName = selectedAccount.name,
+                                        accountKind = paymentKind,
+                                        amount = paymentAmount,
+                                        date = safeDate
+                                    )
+                                    onNavigateBack()
+                                }
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
