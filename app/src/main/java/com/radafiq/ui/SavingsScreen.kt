@@ -47,8 +47,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -96,31 +94,7 @@ fun CustomerSavingsScreen(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = customer.name,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Savings Account",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                    },
-                    actions = {},
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
-                )
+                LedgerBackBar(title = customer.name, subtitle = "Savings account", onBack = onBack)
             }
         ) { padding ->
             LazyColumn(
@@ -572,6 +546,7 @@ private fun SavingsEntryDialog(
     val parsedAmount = amount.toDoubleOrNull() ?: 0.0
     val isValid = parsedAmount > 0.0 && (effectiveMaxAmount == null || parsedAmount <= effectiveMaxAmount)
 
+    val confirmation = rememberOperationConfirmation()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -743,11 +718,17 @@ private fun SavingsEntryDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (isWithdrawal) {
-                        val acct = withdrawableAccounts?.find { it.name == selectedWithdrawAcctName }
-                        onConfirm(amount, note, date, acct?.id ?: "", acct?.name ?: "")
-                    } else {
-                        onConfirm(amount, note, date, selectedBankId, selectedBankName)
+                    confirmation.request(
+                        if (isWithdrawal) "Record withdrawal?" else "Record deposit?",
+                        "Record ${formatMoney(parsedAmount)} in this customer’s savings ledger.",
+                        if (isWithdrawal) "Record withdrawal" else "Record deposit"
+                    ) {
+                        if (isWithdrawal) {
+                            val acct = withdrawableAccounts?.find { it.name == selectedWithdrawAcctName }
+                            onConfirm(amount, note, date, acct?.id ?: "", acct?.name ?: "")
+                        } else {
+                            onConfirm(amount, note, date, selectedBankId, selectedBankName)
+                        }
                     }
                 },
                 enabled = isValid && (!isWithdrawal || (withdrawableAccounts?.isNotEmpty() == true && selectedWithdrawAcctName.isNotBlank())),

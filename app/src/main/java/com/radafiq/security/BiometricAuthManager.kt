@@ -6,24 +6,26 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 
 class BiometricAuthManager {
-    fun canAuthenticate(activity: FragmentActivity): Boolean {
-        val biometricManager = BiometricManager.from(activity)
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        return biometricManager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+    private fun authenticators(allowDeviceCredential: Boolean): Int {
+        val biometric = BiometricManager.Authenticators.BIOMETRIC_STRONG
+        return if (allowDeviceCredential) biometric or BiometricManager.Authenticators.DEVICE_CREDENTIAL else biometric
     }
+
+    fun canAuthenticate(activity: FragmentActivity, allowDeviceCredential: Boolean = true): Boolean =
+        BiometricManager.from(activity).canAuthenticate(authenticators(allowDeviceCredential)) ==
+            BiometricManager.BIOMETRIC_SUCCESS
 
     fun authenticate(
         activity: FragmentActivity,
         title: String,
         subtitle: String,
+        allowDeviceCredential: Boolean = true,
         onSuccess: () -> Unit,
         onFailure: (String) -> Unit
-    ) {
-        val executor = ContextCompat.getMainExecutor(activity)
-        val biometricPrompt = BiometricPrompt(
+    ): BiometricPrompt {
+        val prompt = BiometricPrompt(
             activity,
-            executor,
+            ContextCompat.getMainExecutor(activity),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     onSuccess()
@@ -34,7 +36,7 @@ class BiometricAuthManager {
                 }
 
                 override fun onAuthenticationFailed() {
-                    onFailure("Biometric verification failed. Please try again.")
+                    if (allowDeviceCredential) onFailure("Biometric verification failed. Please try again.")
                 }
             }
         )
@@ -42,12 +44,13 @@ class BiometricAuthManager {
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
-            .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
+            .setAllowedAuthenticators(authenticators(allowDeviceCredential))
+            .apply {
+                if (!allowDeviceCredential) setNegativeButtonText("Cancel")
+            }
             .build()
 
-        biometricPrompt.authenticate(promptInfo)
+        prompt.authenticate(promptInfo)
+        return prompt
     }
 }

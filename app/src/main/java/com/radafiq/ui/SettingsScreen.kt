@@ -1,56 +1,69 @@
 package com.radafiq.ui
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Password
+import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.dotlottie.dlplayer.Mode
-import com.lottiefiles.dotlottie.core.compose.ui.DotLottieAnimation
-import com.lottiefiles.dotlottie.core.util.DotLottieSource
+import coil.compose.AsyncImage
 import com.radafiq.data.profile.UserProfile
 import com.radafiq.data.security.AppSecurityState
 import com.radafiq.data.settings.AppSettingsState
 import com.radafiq.data.settings.AppThemeMode
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsContent(
     settingsState: AppSettingsState,
@@ -75,330 +88,368 @@ fun SettingsContent(
     driveBackupStatusMessage: String,
     onLogout: () -> Unit,
     onLock: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showTitle: Boolean = true
 ) {
-    val backupStatusColor = when {
-        backupStatusMessage.contains("failed", ignoreCase = true) ||
-            backupStatusMessage.contains("error", ignoreCase = true) ||
-            backupStatusMessage.contains("unable", ignoreCase = true) -> MaterialTheme.colorScheme.error
-
-        else -> MaterialTheme.colorScheme.primary
-    }
-
-    val driveStatusColor = when {
-        driveBackupStatusMessage.contains("failed", ignoreCase = true) ||
-            driveBackupStatusMessage.contains("error", ignoreCase = true) ||
-            driveBackupStatusMessage.contains("unable", ignoreCase = true) -> MaterialTheme.colorScheme.error
-
-        else -> MaterialTheme.colorScheme.primary
-    }
-
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .radafiqScrollBackground()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    val busy = isBackupOperationInProgress || isDriveOperationInProgress
+    val confirmation = rememberOperationConfirmation()
+    Box(
+        modifier = modifier.fillMaxSize().radafiqScrollBackground(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        item {
-            PageHeader(
-                title = "Settings",
-                subtitle = "Manage profile, security, local backups, and the account configuration used across the app."
-            )
-        }
-
-        // -- Profile card --
-        item {
-            FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
-                Text(
-                    text = "Profile",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = profile?.displayName?.ifBlank { "Profile not set up" } ?: "Profile not set up",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = profile?.businessName?.ifBlank { "Add your business details" }
-                        ?: "Add your business details",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Button(
-                    onClick = onEditProfile,
-                    modifier = Modifier.wrapContentWidth()
-                ) {
-                    Text("Edit Profile")
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            if (showTitle) {
+                item {
+                    PageHeader(title = "Settings")
                 }
             }
-        }
 
-        // -- Security card --
-        item {
-            FlowCard(accentColor = MaterialTheme.colorScheme.secondary) {
-                Text(
-                    text = "Security",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+            item { SettingsProfile(profile, enabled = !busy, onClick = onEditProfile) }
 
-                SecurityToggleRow(
-                    title = "App lock",
-                    subtitle = if (securityState.hasPasscode) {
-                        "Require a passcode when the app is reopened."
-                    } else {
-                        "Create a passcode to enable app lock."
-                    },
-                    checked = securityState.lockEnabled,
-                    enabled = securityState.hasPasscode,
-                    onCheckedChange = onLockEnabledChanged
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                SecurityToggleRow(
-                    title = "Fingerprint / Face unlock",
-                    subtitle = if (securityState.hasPasscode) {
-                        "Allow biometric unlock in addition to the passcode."
-                    } else {
-                        "Biometrics become available after you create a passcode."
-                    },
-                    checked = securityState.biometricEnabled,
-                    enabled = securityState.hasPasscode,
-                    onCheckedChange = onBiometricEnabledChanged
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Button(
-                    onClick = onOpenSecuritySetup,
-                    modifier = Modifier.wrapContentWidth()
-                ) {
-                    Text(if (securityState.hasPasscode) "Change Passcode" else "Set Passcode")
-                }
-
-                Text(
-                    text = if (securityState.hasRecoveryQuestion) {
-                        "Forgot passcode works only through your saved recovery question: ${securityState.recoveryQuestion}"
-                    } else {
-                        "Add a mandatory recovery question when you set or change your passcode. Forgot-passcode recovery stays unavailable until then."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 10.dp)
-                )
-            }
-        }
-
-        // -- Local Backup & Restore card --
-        item {
-            FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
-                Text(
-                    text = "Backup & Restore",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Export your profile, settings, and ledger data to a JSON file, then import it anytime on this device.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (backupStatusMessage.isNotBlank()) {
-                    Text(
-                        text = backupStatusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = backupStatusColor,
-                        modifier = Modifier.padding(top = 8.dp)
+            item {
+                SettingsSection("Security") {
+                    SecurityToggleRow(
+                        title = "App lock",
+                        icon = Icons.Outlined.Lock,
+                        subtitle = if (securityState.hasPasscode) "Lock after time away from the app."
+                            else "Set a passcode to turn on app lock.",
+                        checked = securityState.lockEnabled,
+                        enabled = securityState.hasPasscode && !busy,
+                        onCheckedChange = { enabled ->
+                            confirmation.request(
+                                if (enabled) "Turn on app lock?" else "Turn off app lock?",
+                                if (enabled) "Radafiq will require an unlock after time away from the app."
+                                else "Radafiq will stop locking automatically after time away.",
+                                if (enabled) "Turn on" else "Turn off"
+                            ) { onLockEnabledChanged(enabled) }
+                        }
+                    )
+                    SettingsDivider()
+                    SecurityToggleRow(
+                        title = "Biometric unlock",
+                        icon = Icons.Outlined.Fingerprint,
+                        subtitle = "Changing this setting requires biometric verification.",
+                        checked = securityState.biometricEnabled,
+                        enabled = securityState.hasPasscode && !busy,
+                        onCheckedChange = { enabled ->
+                            confirmation.request(
+                                if (enabled) "Turn on biometric unlock?" else "Turn off biometric unlock?",
+                                if (enabled) "An enrolled biometric will become an option for unlocking Radafiq."
+                                else "You will use your Radafiq passcode to unlock the app.",
+                                "Verify biometrics"
+                            ) { onBiometricEnabledChanged(enabled) }
+                        }
+                    )
+                    SettingsDivider()
+                    SettingsAction(
+                        title = if (securityState.hasPasscode) "Change passcode" else "Set passcode",
+                        subtitle = if (securityState.hasRecoveryQuestion) {
+                            "Recovery question · ${securityState.recoveryQuestion}"
+                        } else {
+                            "Set a recovery question to reset your passcode."
+                        },
+                        icon = Icons.Outlined.Password,
+                        enabled = !busy,
+                        onClick = onOpenSecuritySetup
                     )
                 }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                ResponsiveTwoPane(
-                    first = { itemModifier ->
-                        Button(
-                            onClick = onBackupToDrive,
-                            enabled = !isBackupOperationInProgress,
-                            modifier = itemModifier
-                        ) {
-                            Text(if (isBackupOperationInProgress) "Please Wait" else "Export Backup")
-                        }
-                    },
-                    second = { itemModifier ->
-                        OutlinedButton(
-                            onClick = onRestoreFromDrive,
-                            enabled = !isBackupOperationInProgress,
-                            modifier = itemModifier
-                        ) {
-                            Text("Import Backup")
-                        }
-                    }
-                )
             }
-        }
 
-        // -- Google Drive Backup & Restore card --
-        item {
-            FlowCard(accentColor = MaterialTheme.colorScheme.tertiary) {
-                Text(
-                    text = "Google Drive Backup",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Sync your ledger data to Google Drive for safe-keeping across devices.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                ResponsiveTwoPane(
-                    first = { itemModifier ->
-                        Button(
-                            onClick = onDriveBackup,
-                            enabled = !isDriveOperationInProgress,
-                            modifier = itemModifier
-                        ) {
-                            Text(if (isDriveOperationInProgress) "Please Wait" else "Backup to Drive")
+            item {
+                SettingsSection("Google Drive") {
+                    SettingsAction(
+                        title = "Back up to Drive",
+                        subtitle = lastDriveBackupTime?.let { "Last backup · $it" }
+                            ?: "Save a copy of your ledger to your Google account.",
+                        icon = Icons.Outlined.CloudUpload,
+                        enabled = !busy,
+                        onClick = {
+                            confirmation.request(
+                                "Back up to Google Drive?",
+                                "This uploads your profile, settings, and ledger and updates your existing Drive backup.",
+                                "Back up"
+                            ) { onDriveBackup() }
                         }
-                    },
-                    second = { itemModifier ->
-                        OutlinedButton(
-                            onClick = onDriveRestore,
-                            enabled = !isDriveOperationInProgress,
-                            modifier = itemModifier
-                        ) {
-                            Text("Restore from Drive")
+                    )
+                    SettingsDivider()
+                    SettingsAction(
+                        title = "Restore from Drive",
+                        subtitle = lastDriveRestoreTime?.let { "Last restore · $it" }.orEmpty(),
+                        icon = Icons.Outlined.CloudDownload,
+                        enabled = !busy,
+                        onClick = {
+                            confirmation.request(
+                                "Restore from Google Drive?",
+                                "The backup can replace matching ledger records, your profile, and app settings.",
+                                "Restore",
+                                destructive = true
+                            ) { onDriveRestore() }
+                        }
+                    )
+                    SettingsStatus(driveBackupStatusMessage, isDriveOperationInProgress)
+                }
+            }
+
+            item {
+                SettingsSection("Backup files") {
+                    SettingsAction(
+                        title = "Export backup",
+                        subtitle = "Save your profile, settings, and ledger as JSON.",
+                        icon = Icons.Outlined.Download,
+                        enabled = !busy,
+                        onClick = {
+                            confirmation.request(
+                                "Export backup file?",
+                                "The exported JSON contains your profile, settings, and ledger data.",
+                                "Choose location"
+                            ) { onBackupToDrive() }
+                        }
+                    )
+                    SettingsDivider()
+                    SettingsAction(
+                        title = "Import backup",
+                        icon = Icons.Outlined.Upload,
+                        enabled = !busy,
+                        onClick = onRestoreFromDrive
+                    )
+                    SettingsStatus(backupStatusMessage, isBackupOperationInProgress)
+                }
+            }
+
+            item {
+                SettingsSection("Appearance") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp).selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AppThemeMode.entries.forEach { mode ->
+                            ThemeChoice(
+                                mode = mode,
+                                selected = settingsState.themeMode == mode,
+                                onClick = {
+                                    if (mode != settingsState.themeMode) {
+                                        confirmation.request(
+                                            "Switch to ${mode.label.lowercase()} theme?",
+                                            "This changes the appearance of Radafiq on this device.",
+                                            "Switch theme"
+                                        ) { onThemeModeSelected(mode) }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
-                )
-
-                if (driveBackupStatusMessage.isNotBlank()) {
-                    Text(
-                        text = driveBackupStatusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = driveStatusColor,
-                        modifier = Modifier.padding(top = 8.dp)
-                    )
-                }
-
-                if (lastDriveBackupTime != null) {
-                    Text(
-                        text = "Last Drive backup: $lastDriveBackupTime",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                }
-                if (lastDriveRestoreTime != null) {
-                    Text(
-                        text = "Last Drive restore: $lastDriveRestoreTime",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
                 }
             }
-        }
 
-        // -- Theme card --
-        item {
-            FlowCard(accentColor = MaterialTheme.colorScheme.tertiary) {
-                Text(
-                    text = "Theme",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    AppThemeMode.values().forEach { mode ->
-                        ThemeModeButton(
-                            label = mode.label,
-                            selected = settingsState.themeMode == mode,
-                            onClick = { onThemeModeSelected(mode) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
-
-        // -- Lock + Sign Out row --
-        item {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.wrapContentWidth()
-            ) {
-                OutlinedButton(
-                    onClick = onLock,
-                    enabled = securityState.hasPasscode,
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.secondary
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+            item {
+                SettingsSection("Session") {
+                    SettingsAction(
+                        title = "Lock app",
+                        icon = Icons.Outlined.Lock,
+                        enabled = securityState.hasPasscode && !busy,
+                        onClick = {
+                            confirmation.request(
+                                "Lock Radafiq?",
+                                "You will need to unlock the app to continue.",
+                                "Lock app"
+                            ) { onLock() }
+                        }
                     )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = "Lock",
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(18.dp)
+                    SettingsDivider()
+                    SettingsAction(
+                        title = "Sign out",
+                        icon = Icons.AutoMirrored.Filled.Logout,
+                        enabled = !busy,
+                        color = MaterialTheme.colorScheme.error,
+                        onClick = {
+                            confirmation.request(
+                                "Sign out of Radafiq?",
+                                "You will leave the current account and return to profile setup.",
+                                "Sign out"
+                            ) { onLogout() }
+                        }
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text("Lock")
-                }
-                OutlinedButton(
-                    onClick = onLogout,
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
-                    )
-                ) {
-                    val logoutSource = if (settingsState.themeMode == AppThemeMode.DARK) {
-                        DotLottieSource.Asset("logout_dark.lottie")
-                    } else {
-                        DotLottieSource.Asset("logout_light.lottie")
-                    }
-                    DotLottieAnimation(
-                        source = logoutSource,
-                        autoplay = true,
-                        loop = false,
-                        speed = 1f,
-                        useFrameInterpolation = true,
-                        playMode = Mode.FORWARD,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Sign Out")
                 }
             }
         }
     }
 }
+
+@Composable
+private fun SettingsProfile(profile: UserProfile?, enabled: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val name = profile?.displayName.orEmpty().trim()
+    val detail = profile?.businessName.orEmpty().ifBlank { profile?.email.orEmpty() }
+    val photo = profile?.photoUrl.orEmpty()
+    val initials = name.split(Regex("\\s+")).filter { it.isNotBlank() }.take(2)
+        .joinToString("") { it.first().uppercase() }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = colors.primary,
+        contentColor = colors.onPrimary
+    ) {
+        Row(
+            modifier = Modifier.padding(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier.size(52.dp).background(
+                    colors.onPrimary.copy(alpha = 0.16f), MaterialTheme.shapes.medium
+                ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (initials.isBlank()) {
+                    RadafiqLogo(size = 52.dp)
+                } else {
+                    Text(initials, style = MaterialTheme.typography.titleLarge)
+                }
+                if (photo.isNotBlank()) {
+                    AsyncImage(
+                        model = photo,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.matchParentSize().clip(MaterialTheme.shapes.medium)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(name.ifBlank { "Profile" }, style = MaterialTheme.typography.headlineSmall)
+                if (detail.isNotBlank()) {
+                    Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onPrimary.copy(alpha = 0.8f))
+                }
+                Text("Edit profile", style = MaterialTheme.typography.labelMedium)
+            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun ThemeChoice(mode: AppThemeMode, selected: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val dark = mode == AppThemeMode.DARK
+    val previewBackground = if (dark) Color(0xFF171717) else Color(0xFFFAFAFA)
+    val previewInk = if (dark) Color(0xFFE6E6E6) else Color(0xFF222222)
+    Column(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.medium)
+            .border(1.dp, if (selected) colors.primary else colors.outlineVariant, MaterialTheme.shapes.medium)
+            .selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .background(previewBackground, RoundedCornerShape(8.dp))
+                .border(1.dp, colors.outlineVariant, RoundedCornerShape(8.dp))
+                .padding(9.dp)
+                .clearAndSetSemantics {},
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(Modifier.fillMaxWidth(0.42f).height(3.dp).background(previewInk, RoundedCornerShape(2.dp)))
+            Box(Modifier.fillMaxWidth().weight(1f).background(previewInk.copy(alpha = 0.2f), RoundedCornerShape(4.dp)))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(mode.label, style = MaterialTheme.typography.labelLarge)
+            if (selected) Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(17.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        LedgerSectionHeading(title)
+        Column(modifier = Modifier.fillMaxWidth()) { content() }
+    }
+}
+
+@Composable
+private fun SettingsAction(
+    title: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    subtitle: String = "",
+    enabled: Boolean = true,
+    color: Color = MaterialTheme.colorScheme.onSurface
+) {
+    val scheme = MaterialTheme.colorScheme
+    val actionColor = if (enabled) color else scheme.onSurface.copy(alpha = 0.38f)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        LedgerIconTile(icon)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = actionColor)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+        }
+        Icon(
+            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = actionColor
+        )
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant
+    )
+}
+
+@Composable
+private fun SettingsStatus(message: String, busy: Boolean) {
+    if (message.isBlank() && !busy) return
+
+    val scheme = MaterialTheme.colorScheme
+    val failed = listOf("failed", "unable", "expired", "timed out", "declined").any {
+        message.contains(it, ignoreCase = true)
+    }
+    SettingsDivider()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (failed) scheme.errorContainer else scheme.surfaceVariant)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (message.isNotBlank()) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (failed) scheme.onErrorContainer else scheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -430,18 +481,7 @@ fun SettingsScreen(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                TopAppBar(
-                    title = { Text("Settings") },
-                    navigationIcon = {
-                        IconButton(onClick = onNavigateBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.12f),
-                        titleContentColor = MaterialTheme.colorScheme.onBackground
-                    )
-                )
+                LedgerBackBar(title = "Settings", onBack = onNavigateBack)
             }
         ) { paddingValues ->
             SettingsContent(
@@ -467,15 +507,18 @@ fun SettingsScreen(
                 driveBackupStatusMessage = driveBackupStatusMessage,
                 onLogout = onLogout,
                 onLock = onLock,
-                modifier = Modifier.padding(paddingValues)
+                modifier = Modifier.padding(paddingValues),
+                showTitle = false
             )
         }
     }
 }
 
+
 @Composable
 private fun SecurityToggleRow(
     title: String,
+    icon: ImageVector,
     subtitle: String,
     checked: Boolean,
     enabled: Boolean,
@@ -484,79 +527,22 @@ private fun SecurityToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(MaterialTheme.shapes.small)
-            .background(
-                color = if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
-                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f)
-            )
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .heightIn(min = 52.dp)
+            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp)
-            )
+        LedgerIconTile(icon)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled,
             colors = radafiqSwitchColors()
         )
-    }
-}
-
-@Composable
-private fun ThemeModeButton(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val containerColor = animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
-        },
-        label = "theme-mode-container"
-    )
-    val contentColor = animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.onPrimary
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
-        label = "theme-mode-content"
-    )
-    val borderColor = animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-        } else {
-            MaterialTheme.colorScheme.outline.copy(alpha = 0.32f)
-        },
-        label = "theme-mode-border"
-    )
-
-    Button(
-        onClick = onClick,
-        modifier = modifier.height(56.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = containerColor.value,
-            contentColor = contentColor.value
-        ),
-        border = BorderStroke(1.dp, borderColor.value),
-        elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
-    ) {
-        Text(label)
     }
 }

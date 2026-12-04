@@ -2,13 +2,16 @@ import os
 import struct
 import sys
 
+# PT_LOAD = 1, PT_GNU_RELRO = 0x6474e552
+PATCH_TYPES = {1, 0x6474e552}
+
 def patch_elf_align(so_path):
     with open(so_path, 'r+b') as f:
         header = f.read(64)
         if len(header) < 64:
             return False
 
-        if header[:4] not in (b'\x7fELF',):
+        if header[:4] != b'\x7fELF':
             return False
 
         is_64bit = header[4] == 2
@@ -17,11 +20,17 @@ def patch_elf_align(so_path):
             e_phentsize = struct.unpack_from('<H', header, 54)[0]
             e_phnum = struct.unpack_from('<H', header, 56)[0]
             ph_size = 56
+            align_offset = 48
+            align_fmt = '<Q'
+            align_size = 8
         else:
             e_phoff = struct.unpack_from('<I', header, 28)[0]
             e_phentsize = struct.unpack_from('<H', header, 42)[0]
             e_phnum = struct.unpack_from('<H', header, 44)[0]
             ph_size = 32
+            align_offset = 28
+            align_fmt = '<I'
+            align_size = 4
 
         if e_phentsize != ph_size:
             return False
@@ -34,26 +43,21 @@ def patch_elf_align(so_path):
             if len(ph) < ph_size:
                 break
 
-            if is_64bit:
-                p_type = struct.unpack_from('<I', ph, 0)[0]
-                p_align = struct.unpack_from('<Q', ph, 48)[0]
-            else:
-                p_type = struct.unpack_from('<I', ph, 0)[0]
-                p_align = struct.unpack_from('<I', ph, 28)[0]
+            p_type = struct.unpack_from('<I', ph, 0)[0]
+            p_align = struct.unpack_from(align_fmt, ph, align_offset)[0]
 
-            if p_type == 1 and p_align == 0x1000:
-                align_size = 8 if is_64bit else 4
-                align_offset = 48 if is_64bit else 28
+            if p_type in PATCH_TYPES and 0 < p_align < 0x4000:
                 f.seek(offset + align_offset)
                 if is_64bit:
                     f.write(struct.pack('<Q', 0x4000))
                 else:
                     f.write(struct.pack('<I', 0x4000))
+                type_name = "PT_LOAD" if p_type == 1 else "PT_GNU_RELRO"
+                print(f"  patched {type_name} p_align: {hex(p_align)} -> 0x4000")
                 patched = True
-                print(f"  patched PT_LOAD p_align: 0x1000 -> 0x4000")
-                break
 
         return patched
+
 
 def main():
     if len(sys.argv) < 2:
@@ -79,6 +83,7 @@ def main():
 
     print(f"\nPatched {patched_count} libraries")
     return 0
+
 
 if __name__ == '__main__':
     sys.exit(main())

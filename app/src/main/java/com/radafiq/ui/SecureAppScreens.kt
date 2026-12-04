@@ -71,6 +71,7 @@ fun ProfileSetupScreen(
     loginRestoreInProgress: Boolean = false,
     signInErrorMessage: String = ""
 ) {
+    val confirmation = rememberOperationConfirmation()
     var displayName by remember(profile?.displayName) { mutableStateOf(profile?.displayName.orEmpty()) }
     var businessName by remember(profile?.businessName) { mutableStateOf(profile?.businessName.orEmpty()) }
     var email by remember(profile?.email) { mutableStateOf(profile?.email.orEmpty()) }
@@ -84,11 +85,21 @@ fun ProfileSetupScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Spacer(modifier = Modifier.height(32.dp))
-
+            Spacer(modifier = Modifier.height(24.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadafiqLogo()
+                Text("Radafiq", style = MaterialTheme.typography.titleMedium)
+            }
             PageHeader(
-                title = "Set Up Profile",
-                subtitle = "Sign in with Google to connect your account, auto-fill your profile, and instantly restore your data from Google Drive."
+                title = if (profile?.isProfileComplete == true) "Edit profile" else "Set up your profile",
+                subtitle = if (profile?.isProfileComplete == true) {
+                    "Update the name and business details shown on your ledger."
+                } else {
+                    "Enter the name and business details you use on your ledger."
+                }
             )
 
             // Google Sign-In card
@@ -126,7 +137,7 @@ fun ProfileSetupScreen(
                                     color = MaterialTheme.colorScheme.secondary
                                 )
                                 Text(
-                                    text = profile?.email.orEmpty(),
+                                    text = profile.email,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -161,7 +172,13 @@ fun ProfileSetupScreen(
                             )
                         } else {
                             Button(
-                                onClick = onSignInWithGoogle,
+                                onClick = {
+                                    confirmation.request(
+                                        "Sign in with Google?",
+                                        "This connects your Google account and may restore an existing Radafiq Drive backup, which can replace matching data.",
+                                        "Sign in"
+                                    ) { onSignInWithGoogle() }
+                                },
                                 enabled = !googleSignInInProgress,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -241,7 +258,13 @@ fun ProfileSetupScreen(
                 )
                 Spacer(modifier = Modifier.height(16.dp))
                 Button(
-                    onClick = { onSave(displayName, businessName, email, photoUrl) },
+                    onClick = {
+                        confirmation.request(
+                            "Save profile?",
+                            "This saves the name and contact details used on your Radafiq profile.",
+                            "Save profile"
+                        ) { onSave(displayName, businessName, email, photoUrl) }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = displayName.isNotBlank() && businessName.isNotBlank() &&
                         (email.isBlank() || android.util.Patterns.EMAIL_ADDRESS.matcher(email).matches())
@@ -264,6 +287,7 @@ fun SecuritySetupScreen(
         enableBiometric: Boolean
     ) -> Unit
 ) {
+    val confirmation = rememberOperationConfirmation()
     var passcode by remember { mutableStateOf("") }
     var confirmPasscode by remember { mutableStateOf("") }
     val availableQuestions = remember(initialRecoveryQuestion) {
@@ -289,8 +313,8 @@ fun SecuritySetupScreen(
             Spacer(modifier = Modifier.height(32.dp))
 
             PageHeader(
-                title = "Protect the App",
-                subtitle = "Add a passcode, choose a mandatory recovery question, and optionally enable fingerprint or face unlock for every launch."
+                title = "Secure your ledger",
+                subtitle = "Set a passcode and recovery question to protect access to Radafiq."
             )
 
             FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
@@ -379,12 +403,18 @@ fun SecuritySetupScreen(
 
                 Button(
                     onClick = {
-                        onSave(
-                            passcode,
-                            selectedRecoveryQuestion,
-                            recoveryAnswer,
-                            useBiometric && biometricAvailable
-                        )
+                        confirmation.request(
+                            "Set app passcode?",
+                            "This sets the passcode and recovery answer used to protect your ledger.",
+                            "Set passcode"
+                        ) {
+                            onSave(
+                                passcode,
+                                selectedRecoveryQuestion,
+                                recoveryAnswer,
+                                useBiometric && biometricAvailable
+                            )
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = passcodesMatch && hasRecoveryDetails
@@ -398,17 +428,15 @@ fun SecuritySetupScreen(
 
 @Composable
 fun ChangePasscodeScreen(
-    biometricAvailable: Boolean,
-    biometricEnabled: Boolean,
     currentRecoveryQuestion: String,
     onSave: (
         currentPasscode: String,
         newPasscode: String,
         recoveryQuestion: String,
-        recoveryAnswer: String,
-        enableBiometric: Boolean
+        recoveryAnswer: String
     ) -> Boolean
 ) {
+    val confirmation = rememberOperationConfirmation()
     var currentPasscode by remember { mutableStateOf("") }
     var newPasscode by remember { mutableStateOf("") }
     var confirmPasscode by remember { mutableStateOf("") }
@@ -419,9 +447,6 @@ fun ChangePasscodeScreen(
         mutableStateOf(availableQuestions.firstOrNull().orEmpty())
     }
     var recoveryAnswer by remember { mutableStateOf("") }
-    var useBiometric by remember(biometricAvailable, biometricEnabled) {
-        mutableStateOf(biometricEnabled && biometricAvailable)
-    }
     var localError by remember { mutableStateOf("") }
 
     val passcodesMatch = newPasscode.length == 6 && newPasscode == confirmPasscode
@@ -441,8 +466,8 @@ fun ChangePasscodeScreen(
             Spacer(modifier = Modifier.height(32.dp))
 
             PageHeader(
-                title = "Change Passcode",
-                subtitle = "Enter the existing passcode first, then save a new passcode and mandatory recovery question details."
+                title = "Change passcode",
+                subtitle = "Enter your current passcode to set a new one."
             )
 
             FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
@@ -510,37 +535,6 @@ fun ChangePasscodeScreen(
                     modifier = Modifier.padding(top = 8.dp)
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Use fingerprint / face unlock",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = if (biometricAvailable) {
-                                "Biometric unlock is available on this device."
-                            } else {
-                                "Biometric unlock is not available on this device."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = useBiometric && biometricAvailable,
-                        onCheckedChange = { useBiometric = it },
-                        enabled = biometricAvailable,
-                        colors = radafiqSwitchColors()
-                    )
-                }
-
                 if (newPasscode.isNotBlank() && !passcodesMatch) {
                     Text(
                         text = "New passcodes must match and contain exactly 6 digits.",
@@ -563,15 +557,20 @@ fun ChangePasscodeScreen(
 
                 Button(
                     onClick = {
-                        val updated = onSave(
-                            currentPasscode,
-                            newPasscode,
-                            selectedRecoveryQuestion,
-                            recoveryAnswer,
-                            useBiometric && biometricAvailable
-                        )
-                        if (!updated) {
-                            localError = "Existing passcode is incorrect."
+                        confirmation.request(
+                            "Change app passcode?",
+                            "The new passcode and recovery answer will replace your current ones.",
+                            "Change passcode"
+                        ) {
+                            val updated = onSave(
+                                currentPasscode,
+                                newPasscode,
+                                selectedRecoveryQuestion,
+                                recoveryAnswer
+                            )
+                            if (!updated) {
+                                localError = "Existing passcode is incorrect."
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -595,6 +594,7 @@ fun AppLockScreen(
     onBiometricFailed: (() -> Unit)? = null,
     onResetWithRecovery: ((recoveryAnswer: String, newPasscode: String, enableBiometric: Boolean) -> Boolean)? = null
 ) {
+    val confirmation = rememberOperationConfirmation()
     var passcode by remember { mutableStateOf("") }
     var showRecoveryFlow by remember(recoveryQuestion) { mutableStateOf(false) }
     var recoveryAnswer by remember { mutableStateOf("") }
@@ -613,7 +613,7 @@ fun AppLockScreen(
     // Auto-trigger biometric on first composition
     LaunchedEffect(Unit) {
         if (canUseBiometric) {
-            onUnlockWithBiometric?.invoke()
+            onUnlockWithBiometric()
         } else {
             showPinEntry = true
         }
@@ -635,21 +635,13 @@ fun AppLockScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Radafiq logo from assets
-            coil.compose.AsyncImage(
-                model = "file:///android_asset/logo-Photoroom.png",
-                contentDescription = "Radafiq Logo",
-                modifier = Modifier
-                    .size(96.dp),
-                contentScale = androidx.compose.ui.layout.ContentScale.Fit
-            )
+            RadafiqLogo(size = 58.dp)
 
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Radafiq",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
+                text = "Unlock Radafiq",
+                style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
@@ -751,13 +743,19 @@ fun AppLockScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                     Button(
                         onClick = {
-                            val reset = onResetWithRecovery?.invoke(
-                                recoveryAnswer,
-                                newPasscode,
-                                useBiometric && biometricAvailable
-                            ) == true
-                            if (!reset) {
-                                localError = "Recovery answer is incorrect."
+                            confirmation.request(
+                                "Reset app passcode?",
+                                "The new passcode will replace your previous passcode if the recovery answer is correct.",
+                                "Reset passcode"
+                            ) {
+                                val reset = onResetWithRecovery?.invoke(
+                                    recoveryAnswer,
+                                    newPasscode,
+                                    useBiometric && biometricAvailable
+                                ) == true
+                                if (!reset) {
+                                    localError = "Recovery answer is incorrect."
+                                }
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -794,7 +792,7 @@ fun AppLockScreen(
                                     ) {
                                         passcode = ""
                                         localError = ""
-                                        onUnlockWithBiometric?.invoke()
+                                        onUnlockWithBiometric()
                                     },
                                 tint = MaterialTheme.colorScheme.primary
                             )
@@ -887,7 +885,7 @@ fun AppLockScreen(
                                             onClick = {
                                                 passcode = ""
                                                 localError = ""
-                                                onUnlockWithBiometric?.invoke()
+                                                onUnlockWithBiometric()
                                             }
                                         ) {
                                             Icon(

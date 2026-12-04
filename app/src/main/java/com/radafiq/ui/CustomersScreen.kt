@@ -1,5 +1,14 @@
 package com.radafiq.ui
 
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material3.OutlinedIconButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -75,8 +84,6 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -138,8 +145,8 @@ internal fun List<CustomerTransaction>.countLogicalTransactions(): Int {
 }
 
 private enum class CustomerViewMode(val label: String) {
-    ACTIVE("Customers"),
-    RECYCLE_BIN("Recycle Bin")
+    ACTIVE("Active"),
+    RECYCLE_BIN("Recycle bin")
 }
 
 private enum class TransactionTypeFilter(val label: String) {
@@ -159,22 +166,23 @@ fun CustomersScreen(
     selectedAccountIds: Set<String>,
     vm: MainViewModel = viewModel(),
     modifier: Modifier = Modifier,
-    onOpenCustomer: (String) -> Unit = {}
+    onOpenCustomer: (String) -> Unit = {},
+    onAddCustomer: () -> Unit
 ) {
     val customers by vm.customers.collectAsState()
     val deletedCustomers by vm.deletedCustomers.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
-    var viewMode by remember { mutableStateOf(CustomerViewMode.ACTIVE) }
-    var searchQuery by remember { mutableStateOf("") }
+    val confirmation = rememberOperationConfirmation()
+    var viewMode by rememberSaveable { mutableStateOf(CustomerViewMode.ACTIVE) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
 
     val allVisibleCustomers = if (viewMode == CustomerViewMode.ACTIVE) customers else deletedCustomers
-    val allVisibleKey = allVisibleCustomers.sumOf { it.snapshotVersion }
 
     // Sort alphabetically, then filter by search
-    val sortedCustomers = remember(allVisibleKey) {
+    val sortedCustomers = remember(allVisibleCustomers) {
         allVisibleCustomers.sortedBy { it.name.uppercase() }
     }
-    val visibleCustomers = remember(allVisibleKey, searchQuery) {
+    val visibleCustomers = remember(sortedCustomers, searchQuery) {
         if (searchQuery.isBlank()) sortedCustomers
         else sortedCustomers.filter { it.name.contains(searchQuery, ignoreCase = true) }
     }
@@ -184,7 +192,7 @@ fun CustomersScreen(
     // When a letter header is inserted, it occupies an item too.
     // We build a flat ordered list of items: LetterHeader | CustomerItem
 
-    val listItems = remember(allVisibleKey, searchQuery) {
+    val listItems = remember(sortedCustomers, searchQuery) {
         if (visibleCustomers.isEmpty() || searchQuery.isNotBlank()) {
             // No letter headers when searching
             visibleCustomers.map { CustomerListItem.Customer(it) }
@@ -234,65 +242,78 @@ fun CustomersScreen(
     )
     val isSyncing = syncStatus.state == MainViewModel.SyncState.SYNCING
 
+    val hasAlphabetIndex = viewMode == CustomerViewMode.ACTIVE && searchQuery.isBlank() && indexLetters.isNotEmpty()
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .radafiqScrollBackground()
-                .padding(start = 16.dp, end = 36.dp), // right padding leaves room for index strip
-            contentPadding = PaddingValues(top = 16.dp, bottom = 120.dp),
+                .padding(start = 20.dp, end = if (hasAlphabetIndex) 36.dp else 20.dp),
+            contentPadding = PaddingValues(top = 16.dp, bottom = 25.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item {
-                PageHeader(
-                    title = viewMode.label,
-                    subtitle = if (viewMode == CustomerViewMode.ACTIVE) {
-                        "Manage customer ledgers, due collections, and settled transactions."
-                    } else {
-                        "Restore customers or remove old records forever."
-                    },
-                    trailing = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PageHeader(
+                        title = "Customers",
+                        subtitle = if (customers.size == 1) "1 active customer ledger" else "${customers.size} active customer ledgers"
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = onAddCustomer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.weight(1f).heightIn(min = 49.dp)
                         ) {
-                            if (syncStatus.message.isNotBlank()) {
-                                Text(
-                                    text = syncStatus.message,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = when (syncStatus.state) {
-                                        MainViewModel.SyncState.SUCCESS -> MaterialTheme.colorScheme.secondary
-                                        MainViewModel.SyncState.ERROR -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 2,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                            }
-                            IconButton(onClick = { vm.triggerSync() }) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Sync to Drive",
-                                    tint = when (syncStatus.state) {
-                                        MainViewModel.SyncState.SUCCESS -> MaterialTheme.colorScheme.secondary
-                                        MainViewModel.SyncState.ERROR -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.primary
-                                    },
-                                    modifier = if (isSyncing) Modifier.rotate(rotation) else Modifier
-                                )
-                            }
-                            TextButton(
-                                onClick = {
-                                    viewMode = if (viewMode == CustomerViewMode.ACTIVE)
-                                        CustomerViewMode.RECYCLE_BIN else CustomerViewMode.ACTIVE
-                                }
-                            ) {
-                                Text(if (viewMode == CustomerViewMode.ACTIVE) "Recycle Bin" else "Customers")
-                            }
+                            Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Add customer")
+                        }
+                        OutlinedIconButton(
+                            onClick = {
+                                confirmation.request(
+                                    "Sync to Google Drive?",
+                                    "This uploads your current ledger and updates your existing Drive backup.",
+                                    "Sync to Drive"
+                                ) { vm.triggerSync() }
+                            },
+                            enabled = !isSyncing,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.size(49.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Sync to Drive",
+                                modifier = if (isSyncing) Modifier.rotate(rotation) else Modifier
+                            )
                         }
                     }
-                )
+                    if (syncStatus.message.isNotBlank()) {
+                        Text(
+                            syncStatus.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                    }
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        CustomerViewMode.entries.forEachIndexed { index, mode ->
+                            SegmentedButton(
+                                selected = viewMode == mode,
+                                onClick = {
+                                    viewMode = mode
+                                    coroutineScope.launch { listState.scrollToItem(0) }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index, CustomerViewMode.entries.size),
+                                label = { Text(mode.label) }
+                            )
+                        }
+                    }
+                }
             }
 
             item {
@@ -300,6 +321,7 @@ fun CustomersScreen(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
                     label = { Text("Search customers") },
+                    shape = MaterialTheme.shapes.medium,
                     singleLine = true,
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     modifier = Modifier.fillMaxWidth()
@@ -308,21 +330,17 @@ fun CustomersScreen(
 
             if (visibleCustomers.isEmpty()) {
                 item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(420.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        EmptyState(
-                            title = if (viewMode == CustomerViewMode.ACTIVE) "No customers yet"
-                                    else "Recycle bin is empty",
-                            subtitle = if (viewMode == CustomerViewMode.ACTIVE)
-                                "Tap + to add your first customer ledger."
-                            else
-                                "Deleted customers will wait here before permanent removal."
-                        )
+                    val title = when {
+                        searchQuery.isNotBlank() -> "No matching customers"
+                        viewMode == CustomerViewMode.ACTIVE -> "No customers yet"
+                        else -> "Recycle bin is empty"
                     }
+                    val subtitle = when {
+                        searchQuery.isNotBlank() -> "Try a different customer name."
+                        viewMode == CustomerViewMode.ACTIVE -> "Add a customer to start tracking their transactions."
+                        else -> "Deleted customer ledgers will appear here."
+                    }
+                    EmptyState(title, subtitle)
                 }
             } else {
                 items(listItems, key = { item ->
@@ -368,7 +386,7 @@ fun CustomersScreen(
         }
 
         // Alphabet index strip — only show in active mode with no search query
-        if (viewMode == CustomerViewMode.ACTIVE && searchQuery.isBlank() && indexLetters.isNotEmpty()) {
+        if (hasAlphabetIndex) {
             AlphabetIndexStrip(
                 letters = indexLetters,
                 onLetterSelected = { letter ->
@@ -1034,80 +1052,65 @@ fun CustomerCard(
 
 // ── Simple list row — tapping opens the detail screen ────────────────────────
 @Composable
-fun CustomerListRow(
-    customer: CustomerSummary,
-    onClick: () -> Unit
-) {
-    FlowCard(
-        accentColor = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.bounceClick(onClick = onClick)
-    ) {
+fun CustomerListRow(customer: CustomerSummary, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val transactionCount = remember(customer.transactions) {
+        customer.transactions.filter { it.isVisibleInTransactions() }.countLogicalTransactions()
+    }
+    Column {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 68.dp)
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(colors.surfaceContainerHigh, MaterialTheme.shapes.medium),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(34.dp)
-                        .height(34.dp)
-                        .clip(RoundedCornerShape(17.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = initialsFor(customer.name),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Column(modifier = Modifier.padding(start = 10.dp)) {
-                    Text(
-                        // BUG-07: Guard against blank customer names
-                        text = customer.name.ifBlank { "Unnamed Customer" },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${customer.transactions.filter { it.isVisibleInTransactions() }.countLogicalTransactions()} transaction(s)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(initialsFor(customer.name), style = MaterialTheme.typography.labelLarge)
             }
-            Column(horizontalAlignment = Alignment.End) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(customer.name.ifBlank { "Unnamed customer" }, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (transactionCount == 1) "1 transaction" else "$transactionCount transactions",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant
+                )
+            }
+            Column(
+                modifier = Modifier.widthIn(max = 149.dp),
+                horizontalAlignment = Alignment.End
+            ) {
                 AnimatedMoney(
                     value = customer.balance,
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = if (customer.balance > 0.0) warningColor() else MaterialTheme.colorScheme.primary
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2
                 )
                 Text(
-                    text = if (customer.balance > 0.0) "Due" else "Settled",
+                    if (customer.balance > 0.0) "Due" else "Settled",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = colors.onSurfaceVariant
                 )
                 if (customer.savingsBalance > 0.0) {
                     Text(
-                        text = "Savings ${formatMoney(customer.savingsBalance)}",
+                        "Savings ${formatMoney(customer.savingsBalance)}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(top = 2.dp)
+                        color = colors.onSurfaceVariant
                     )
                 }
             }
         }
+        HorizontalDivider(color = colors.outlineVariant)
     }
 }
 
-// ── Full-screen customer detail ───────────────────────────────────────────────
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomerDetailScreen(
@@ -1118,6 +1121,7 @@ fun CustomerDetailScreen(
     onOpenSavings: (String) -> Unit = {},
     snackbarHostState: SnackbarHostState = SnackbarHostState()
 ) {
+    val confirmation = rememberOperationConfirmation()
     val customers by vm.customers.collectAsState()
     val customer = customers.find { it.id == customerId }
 
@@ -1334,63 +1338,52 @@ fun CustomerDetailScreen(
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = customer.name,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Balance: ${formatMoney(liveSummary.balance)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (liveSummary.balance > 0.0) warningColor()
-                                        else MaterialTheme.colorScheme.primary
-                            )
+                LedgerBackBar(
+                    title = customer.name,
+                    subtitle = "Balance ${formatMoney(liveSummary.balance)}",
+                    onBack = onBack
+                ) {
+                    IconButton(onClick = { showAddTransaction = true }) {
+                        Icon(Icons.Filled.Add, contentDescription = "Add transaction")
+                    }
+                    var actionsOpen by rememberSaveable { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { actionsOpen = true }) {
+                            Icon(Icons.Outlined.MoreVert, contentDescription = "Customer options")
                         }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
-                                contentDescription = "Back"
+                        DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Savings") },
+                                leadingIcon = { Icon(Icons.Filled.Savings, null) },
+                                onClick = {
+                                    actionsOpen = false
+                                    onOpenSavings(customer.id)
+                                }
                             )
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = { onOpenSavings(customer.id) }) {
-                            Icon(
-                                imageVector = Icons.Filled.Savings,
-                                contentDescription = "Savings",
-                                tint = MaterialTheme.colorScheme.primary
+                            DropdownMenuItem(
+                                text = { Text("Share statement") },
+                                leadingIcon = { Icon(Icons.Filled.Share, null) },
+                                onClick = {
+                                    actionsOpen = false
+                                    showShareDialog = true
+                                }
                             )
-                        }
-                        IconButton(onClick = { showShareDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Filled.Share,
-                                contentDescription = "Share Statement"
-                            )
-                        }
-                        IconButton(onClick = { showAddTransaction = true }) {
-                            Icon(Icons.Filled.Add, contentDescription = "Add Transaction")
-                        }
-                        IconButton(onClick = {
-                            vm.deleteCustomer(customerId = customer.id, customerName = customer.name)
-                        }) {
-                            Icon(
-                                Icons.Filled.Delete,
-                                contentDescription = "Delete Customer",
-                                tint = MaterialTheme.colorScheme.error
+                            DropdownMenuItem(
+                                text = { Text("Delete customer") },
+                                leadingIcon = { Icon(Icons.Filled.Delete, null) },
+                                onClick = {
+                                    actionsOpen = false
+                                    confirmation.request(
+                                        "Move customer to recycle bin?",
+                                        "${customer.name} and their ledger will be moved to the recycle bin.",
+                                        "Move to bin",
+                                        destructive = true
+                                    ) { vm.deleteCustomer(customerId = customer.id, customerName = customer.name) }
+                                }
                             )
                         }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color.Transparent
-                    )
-                )
+                    }
+                }
             }
         ) { padding ->
             Box(modifier = Modifier.fillMaxSize()) {
@@ -1595,15 +1588,21 @@ fun CustomerDetailScreen(
                                             // Full payment button
                                             Button(
                                                 onClick = {
-                                                    coroutineScope.launch {
-                                                        accountPaySavingId = breakdown.accountId
-                                                        try {
-                                                            applyAccountPayment(
-                                                                breakdown.accountId,
-                                                                breakdown.totalDue
-                                                            )
-                                                        } finally {
-                                                            accountPaySavingId = null
+                                                    confirmation.request(
+                                                        "Record full payment?",
+                                                        "Apply ${formatMoney(breakdown.totalDue)} to ${breakdown.accountName} for ${customer.name}.",
+                                                        "Record payment"
+                                                    ) {
+                                                        coroutineScope.launch {
+                                                            accountPaySavingId = breakdown.accountId
+                                                            try {
+                                                                applyAccountPayment(
+                                                                    breakdown.accountId,
+                                                                    breakdown.totalDue
+                                                                )
+                                                            } finally {
+                                                                accountPaySavingId = null
+                                                            }
                                                         }
                                                     }
                                                 },
@@ -2104,22 +2103,28 @@ fun CustomerDetailScreen(
                         duration = SnackbarDuration.Short
                     )
                     if (result == SnackbarResult.ActionPerformed) {
-                        // Deduplicate by group key — transferTransaction already discovers
-                        // and moves all siblings internally, so iterating every transaction
-                        // would create transient duplicates on the second+ siblings.
-                        val seenKeys = mutableSetOf<String>()
-                        event.transactions.forEach { txn ->
-                            val key = when {
-                                txn.splitGroupId.isNotBlank() -> "s:${txn.splitGroupId}"
-                                txn.emiGroupId.isNotBlank() -> "e:${txn.emiGroupId}"
-                                else -> "t:${txn.id}"
-                            }
-                            if (seenKeys.add(key)) {
-                                vm.transferTransaction(
-                                    transaction = txn.copy(customerId = event.toCustomerId),
-                                    newCustomerId = event.fromCustomerId,
-                                    newCustomerName = event.fromCustomerName
-                                )
+                        confirmation.request(
+                            "Undo transfer?",
+                            "Move the transferred transactions back to ${event.fromCustomerName}.",
+                            "Undo transfer"
+                        ) {
+                            // Deduplicate by group key — transferTransaction already discovers
+                            // and moves all siblings internally, so iterating every transaction
+                            // would create transient duplicates on the second+ siblings.
+                            val seenKeys = mutableSetOf<String>()
+                            event.transactions.forEach { txn ->
+                                val key = when {
+                                    txn.splitGroupId.isNotBlank() -> "s:${txn.splitGroupId}"
+                                    txn.emiGroupId.isNotBlank() -> "e:${txn.emiGroupId}"
+                                    else -> "t:${txn.id}"
+                                }
+                                if (seenKeys.add(key)) {
+                                    vm.transferTransaction(
+                                        transaction = txn.copy(customerId = event.toCustomerId),
+                                        newCustomerId = event.fromCustomerId,
+                                        newCustomerName = event.fromCustomerName
+                                    )
+                                }
                             }
                         }
                     }
@@ -2194,13 +2199,19 @@ fun CustomerDetailScreen(
                     onClick = {
                         val amount = enteredAmount ?: return@Button
                         if (amount <= 0.0 || amount > target.totalDue) return@Button
-                        coroutineScope.launch {
-                            accountPaySavingId = target.accountId
-                            try {
-                                applyAccountPayment(target.accountId, amount)
-                            } finally {
-                                accountPaySavingId = null
-                                accountPayTarget = null
+                        confirmation.request(
+                            "Record partial payment?",
+                            "Apply ${formatMoney(amount)} to the oldest unpaid transactions for ${target.accountName}.",
+                            "Record payment"
+                        ) {
+                            coroutineScope.launch {
+                                accountPaySavingId = target.accountId
+                                try {
+                                    applyAccountPayment(target.accountId, amount)
+                                } finally {
+                                    accountPaySavingId = null
+                                    accountPayTarget = null
+                                }
                             }
                         }
                     },
@@ -2395,6 +2406,7 @@ fun DeletedCustomerCard(
     onRestore: () -> Unit,
     onDeleteForever: () -> Unit
 ) {
+    val confirmation = rememberOperationConfirmation()
     FlowCard(accentColor = dangerColor()) {
         Column {
             Text(
@@ -2435,7 +2447,13 @@ fun DeletedCustomerCard(
             ResponsiveTwoPane(
                 first = { itemModifier ->
                     OutlinedButton(
-                        onClick = onRestore,
+                        onClick = {
+                            confirmation.request(
+                                "Restore customer?",
+                                "Move ${customer.name} and their ledger back to active customers.",
+                                "Restore customer"
+                            ) { onRestore() }
+                        },
                         modifier = itemModifier
                     ) {
                         Icon(Icons.Filled.Restore, contentDescription = "Restore Customer")
@@ -2445,7 +2463,14 @@ fun DeletedCustomerCard(
                 },
                 second = { itemModifier ->
                     OutlinedButton(
-                        onClick = onDeleteForever,
+                        onClick = {
+                            confirmation.request(
+                                "Permanently delete customer?",
+                                "This permanently removes ${customer.name} and their ledger. You cannot undo this.",
+                                "Delete forever",
+                                destructive = true
+                            ) { onDeleteForever() }
+                        },
                         modifier = itemModifier
                     ) {
                         Icon(Icons.Filled.Delete, contentDescription = "Delete Forever")
@@ -2725,6 +2750,7 @@ private fun PartialPaymentDialog(
     onSave: (String) -> Unit
 ) {
     val useDarkTheme = LocalRadafiqDarkTheme.current
+    val confirmation = rememberOperationConfirmation()
     var dueAmount by remember { mutableStateOf("") }
     val remaining = (transaction.amount - transaction.partialPaidAmount).coerceAtLeast(0.0)
 
@@ -2761,7 +2787,14 @@ private fun PartialPaymentDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(dueAmount) },
+                onClick = {
+                    val amount = dueAmount
+                    confirmation.request(
+                        "Record partial payment?",
+                        "Record ${formatMoney(amount.toDouble())} against ${transaction.name}.",
+                        "Record payment"
+                    ) { onSave(amount) }
+                },
                 enabled = dueAmount.toDoubleOrNull() != null
             ) {
                 Text("Save")
@@ -3154,7 +3187,8 @@ fun TransactionEditorDialog(
     }
 
     val isNewCreditCard = transaction == null && selectedKind == AccountKind.CREDIT_CARD
-    val calculatedAmount = remember(amountExpression) { evaluateAmountExpression(amountExpression) }
+    val amountEvaluation = remember(amountExpression) { evaluateAmountExpression(amountExpression) }
+    val calculatedAmount = amountEvaluation.value
     val emiMonthsInt = emiMonths.toIntOrNull()?.takeIf { it in 2..120 }
     val baseEmi = if (calculatedAmount != null && emiMonthsInt != null) calculatedAmount / emiMonthsInt else null
     val firstOverride = emiFirstMonthOverride.toDoubleOrNull()
@@ -3181,6 +3215,7 @@ fun TransactionEditorDialog(
         if (selectedKind != AccountKind.CREDIT_CARD) emiEnabled = false
     }
 
+    val confirmation = rememberOperationConfirmation()
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = if (useDarkTheme) Color(0xFF121212) else MaterialTheme.colorScheme.surface,
@@ -3457,9 +3492,8 @@ fun TransactionEditorDialog(
                             style = MaterialTheme.typography.headlineMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(top = 8.dp),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
                         )
                         if (splitTotal != null) {
                             Text(
@@ -3473,12 +3507,19 @@ fun TransactionEditorDialog(
                 }
 
                 if (!splitEnabled || transaction != null) {
+                    val amountError = amountEvaluation.error
                     Text(
-                        text = if (calculatedAmount != null) "= ${formatMoney(calculatedAmount)}"
-                        else "Enter an amount or arithmetic expression",
+                        text = when {
+                            amountError != null -> amountError
+                            calculatedAmount != null -> "= ${formatMoney(calculatedAmount)}"
+                            else -> "Enter an amount or arithmetic expression"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 8.dp, bottom = 8.dp)
+                        color = if (amountError != null) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(top = 8.dp, bottom = 8.dp)
+                            .semantics { if (amountError != null) liveRegion = LiveRegionMode.Polite }
                     )
 
                     CalculatorPad(
@@ -3648,50 +3689,72 @@ fun TransactionEditorDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    // EMI installment being converted to split
-                    if (isEditingEmi && emiSplitEnabled && onSaveSplit != null) {
-                        onSaveSplit.invoke(transactionName, transactionDate, emiSplitEntries)
-                        onDismiss()
-                        return@TextButton
+                    val convertingInstallment = isEditingEmi && emiSplitEnabled && onSaveSplit != null
+                    val isEditing = transaction != null
+                    val title = when {
+                        convertingInstallment -> "Split installment?"
+                        isEditing -> "Save transaction changes?"
+                        emiEnabled -> "Create installment plan?"
+                        splitEnabled -> "Add split transaction?"
+                        else -> "Add transaction?"
                     }
-                    if (splitEnabled && transaction == null) {
-                        // Save as split transactions — amount comes from split entries
-                        onSaveSplit?.invoke(transactionName, transactionDate, splitEntries)
+                    val message = when {
+                        convertingInstallment -> "This replaces the selected installment with split entries in ${customer.name}’s ledger."
+                        emiEnabled && emiMonthsInt != null -> "This adds ${emiMonthsInt} installments for ${transactionName.trim()} to ${customer.name}’s ledger."
+                        else -> "This updates the ledger for ${customer.name} with ${transactionName.trim()}."
+                    }
+                    val action = when {
+                        convertingInstallment -> "Split installment"
+                        isEditing -> "Save changes"
+                        emiEnabled -> "Create plan"
+                        else -> "Add transaction"
+                    }
+                    confirmation.request(title, message, action) saveTransaction@{
+                        // EMI installment being converted to split
+                        if (isEditingEmi && emiSplitEnabled && onSaveSplit != null) {
+                            onSaveSplit.invoke(transactionName, transactionDate, emiSplitEntries)
+                            onDismiss()
+                            return@saveTransaction
+                        }
+                        if (splitEnabled && transaction == null) {
+                            // Save as split transactions — amount comes from split entries
+                            onSaveSplit?.invoke(transactionName, transactionDate, splitEntries)
+                            vm.clearDraftTransaction()
+                            onDismiss()
+                            return@saveTransaction
+                        }
+                        val amount = calculatedAmount ?: return@saveTransaction
+                        val isPerson = selectedKind == AccountKind.PERSON
+                        val activeAccount = if (isPerson) null else (selectedAccount ?: return@saveTransaction)
+                        val resolvedAccountId   = if (isPerson) "person_${personName.trim().lowercase().replace(" ", "_")}" else activeAccount!!.id
+                        val resolvedAccountName = if (isPerson) personName.trim() else activeAccount!!.name
+
+                        if (emiEnabled && emiMonthsInt != null && onSaveEmi != null) {
+                            onSaveEmi(
+                                transactionName,
+                                resolvedAccountId,
+                                resolvedAccountName,
+                                emiMonthsInt,
+                                amount,
+                                transactionDate,
+                                firstOverride,
+                                if (emiManualDates) emiDateOverrides else mapOf()
+                            )
+                        } else {
+                            onSave(
+                                transactionName,
+                                resolvedAccountId,
+                                resolvedAccountName,
+                                selectedKind,
+                                amount.toString(),
+                                transactionDate,
+                                if (isPerson) personName.trim() else "",
+                                if (isEditingEmi) dueDate else ""
+                            )
+                        }
                         vm.clearDraftTransaction()
                         onDismiss()
-                        return@TextButton
                     }
-                    val amount = calculatedAmount ?: return@TextButton
-                    val isPerson = selectedKind == AccountKind.PERSON
-                    val activeAccount = if (isPerson) null else (selectedAccount ?: return@TextButton)
-                    val resolvedAccountId   = if (isPerson) "person_${personName.trim().lowercase().replace(" ", "_")}" else activeAccount!!.id
-                    val resolvedAccountName = if (isPerson) personName.trim() else activeAccount!!.name
-
-                    if (emiEnabled && emiMonthsInt != null && onSaveEmi != null) {
-                        onSaveEmi(
-                            transactionName,
-                            resolvedAccountId,
-                            resolvedAccountName,
-                            emiMonthsInt,
-                            amount,
-                            transactionDate,
-                            firstOverride,
-                            if (emiManualDates) emiDateOverrides else mapOf()
-                        )
-                    } else {
-                        onSave(
-                            transactionName,
-                            resolvedAccountId,
-                            resolvedAccountName,
-                            selectedKind,
-                            amount.toString(),
-                            transactionDate,
-                            if (isPerson) personName.trim() else "",
-                            if (isEditingEmi) dueDate else ""
-                        )
-                    }
-                    vm.clearDraftTransaction()
-                    onDismiss()
                 },
                 enabled = transactionName.isNotBlank() &&
                     transactionDate.isNotBlank() &&
@@ -4905,9 +4968,13 @@ internal fun DatePickerDialog(
     }
 }
 
-private fun evaluateAmountExpression(expression: String): Double? {
-    val parser = AmountExpressionParser(expression)
-    return parser.parse()
+private data class AmountEvaluation(val value: Double? = null, val error: String? = null)
+
+private fun evaluateAmountExpression(expression: String): AmountEvaluation {
+    if ("++" in expression.filterNot(Char::isWhitespace)) {
+        return AmountEvaluation(error = "Invalid amount. Use a single + between amounts.")
+    }
+    return AmountEvaluation(value = AmountExpressionParser(expression).parse())
 }
 
 private class AmountExpressionParser(
@@ -5108,7 +5175,7 @@ private fun ShareStatementDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        "Generate a PDF statement with customer details, transactions, and EMI schedule.",
+                        "This PDF can include private customer and financial details. Confirm before sharing it outside Radafiq.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

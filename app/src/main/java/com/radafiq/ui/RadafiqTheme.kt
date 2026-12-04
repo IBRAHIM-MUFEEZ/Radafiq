@@ -1,9 +1,14 @@
 package com.radafiq.ui
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.ui.text.font.FontFamily
 import android.app.Activity
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -14,11 +19,11 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,7 +48,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Surface
@@ -67,10 +71,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,91 +88,102 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.radafiq.data.settings.AppThemeMode
+import java.text.NumberFormat
+import java.util.Locale
 
-// ── New "Warm Modern Fintech" palette ─────────────────────────────────────
-// Dark mode neutrals (warm slate)
-private val DarkBg             = Color(0xFF0A0A0A)
-private val DarkSurface         = Color(0xFF1C1C1E)
-private val DarkElevated        = Color(0xFF32324A)
-private val DarkOutline         = Color(0xFF333344)
-private val DarkTextPrimary     = Color(0xFFF0F0F4)
-private val DarkTextMuted       = Color(0xFF8888A0)
+private val DarkBg = Color(0xFF000000)
+private val DarkSurface = Color(0xFF121212)
+private val DarkElevated = Color(0xFF1D1D1D)
+private val DarkTextPrimary = Color(0xFFF7F7F7)
+private val DarkTextMuted = Color(0xFFB8B8B8)
 
-// Light mode neutrals (warm gray)
-private val LightBg             = Color(0xFFF5F3F0)
-private val LightSurface        = Color(0xFFFFFFFF)
-private val LightElevated       = Color(0xFFFFFFFF)
-private val LightOutline        = Color(0xFFDDD8D0)
-private val LightTextPrimary    = Color(0xFF1A1A22)
-private val LightTextMuted      = Color(0xFF777780)
+private val LightBg = Color(0xFFFFFFFF)
+private val LightSurface = Color(0xFFFFFFFF)
+private val LightTextPrimary = Color(0xFF141414)
+private val LightTextMuted = Color(0xFF555555)
 
-// Accent palette — warm cobalt + supporting hues
-private val AccentCobalt        = Color(0xFF5B7FFF)
-private val AccentCobaltDeep    = Color(0xFF4A6CF0)
-private val AccentTeal          = Color(0xFF2DD4A0)
-private val AccentTealDeep      = Color(0xFF10B981)
-private val AccentAmber         = Color(0xFFFBBF24)
-private val AccentWarmAmber     = Color(0xFFF59E5A)
-private val AccentRose          = Color(0xFFFB7185)
-private val AccentCyan          = Color(0xFF22D3EE)
-private val AccentOrange        = Color(0xFFFB923C)
-private val AccentCoralRed      = Color(0xFFFF6B6A)
-
-private val RadafiqLightColors: ColorScheme = lightColorScheme(
-    primary = AccentCobalt,
-    onPrimary = LightSurface,
-    primaryContainer = Color(0xFFEEF2FF),
-    onPrimaryContainer = Color(0xFF1A1A3E),
-    secondary = AccentTealDeep,
-    onSecondary = LightSurface,
-    secondaryContainer = Color(0xFFECFDF5),
-    onSecondaryContainer = Color(0xFF0F2D24),
-    tertiary = Color(0xFFD97706),
-    onTertiary = LightSurface,
-    error = Color(0xFFDC2626),
-    onError = LightSurface,
+private val RadafiqLightColors = lightColorScheme(
+    primary = Color(0xFF161616),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFEBEBEB),
+    onPrimaryContainer = Color(0xFF141414),
+    secondary = Color(0xFF444444),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFEEEEEE),
+    onSecondaryContainer = Color(0xFF141414),
+    tertiary = Color(0xFF666666),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFF0F0F0),
+    onTertiaryContainer = Color(0xFF262626),
+    error = Color(0xFF242424),
+    onError = Color.White,
+    errorContainer = Color(0xFFE5E5E5),
+    onErrorContainer = Color(0xFF141414),
     background = LightBg,
     onBackground = LightTextPrimary,
     surface = LightSurface,
     onSurface = LightTextPrimary,
-    surfaceVariant = Color(0xFFF0EEF8),
+    surfaceVariant = Color(0xFFF4F4F4),
     onSurfaceVariant = LightTextMuted,
-    outline = LightOutline
+    surfaceContainer = Color(0xFFF4F4F4),
+    surfaceContainerHigh = Color(0xFFEDEDED),
+    outline = Color(0xFF737373),
+    outlineVariant = Color(0xFFDCDCDC),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFFAFAFA),
+    surfaceContainerHighest = Color(0xFFE7E7E7),
+    surfaceBright = Color.White,
+    surfaceDim = Color(0xFFDEDEDE),
+    inverseSurface = Color(0xFF202020),
+    inverseOnSurface = Color(0xFFF4F4F4),
+    inversePrimary = Color(0xFFE6E6E6),
+    surfaceTint = Color(0xFF161616)
 )
 
-private val RadafiqDarkColors: ColorScheme = darkColorScheme(
-    primary = AccentCobalt,
-    onPrimary = DarkTextPrimary,
-    primaryContainer = Color(0xFF1A2355),
-    onPrimaryContainer = DarkTextPrimary,
-    secondary = AccentTeal,
-    onSecondary = DarkBg,
-    secondaryContainer = Color(0xFF0F2D24),
-    onSecondaryContainer = Color(0xFFA7F3D0),
-    tertiary = AccentWarmAmber,
-    onTertiary = DarkBg,
-    error = AccentCoralRed,
-    onError = DarkTextPrimary,
+private val RadafiqDarkColors = darkColorScheme(
+    primary = Color(0xFFF1F1F1),
+    onPrimary = Color(0xFF141414),
+    primaryContainer = Color(0xFF2D2D2D),
+    onPrimaryContainer = Color(0xFFF7F7F7),
+    secondary = Color(0xFFC4C4C4),
+    onSecondary = Color(0xFF141414),
+    secondaryContainer = Color(0xFF292929),
+    onSecondaryContainer = Color(0xFFE5E5E5),
+    tertiary = Color(0xFFA8A8A8),
+    onTertiary = Color(0xFF181818),
+    tertiaryContainer = Color(0xFF323232),
+    onTertiaryContainer = Color(0xFFEDEDED),
+    error = Color(0xFFEDEDED),
+    onError = Color(0xFF141414),
+    errorContainer = Color(0xFF333333),
+    onErrorContainer = Color(0xFFFFFFFF),
     background = DarkBg,
     onBackground = DarkTextPrimary,
     surface = DarkSurface,
     onSurface = DarkTextPrimary,
-    surfaceVariant = DarkSurface,
+    surfaceVariant = DarkElevated,
     onSurfaceVariant = DarkTextMuted,
-    outline = DarkOutline
+    surfaceContainer = DarkElevated,
+    surfaceContainerHigh = Color(0xFF292929),
+    outline = Color(0xFF929292),
+    outlineVariant = Color(0xFF363636),
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = DarkSurface,
+    surfaceContainerHighest = Color(0xFF343434),
+    surfaceBright = Color(0xFF373737),
+    surfaceDim = Color.Black,
+    inverseSurface = Color(0xFFE9E9E9),
+    inverseOnSurface = Color(0xFF252525),
+    inversePrimary = Color(0xFF333333),
+    surfaceTint = Color(0xFFF1F1F1)
 )
 
 internal val LocalRadafiqDarkTheme = staticCompositionLocalOf { true }
 
-/**
- * Shared Switch colors for every toggle in the app.
- * Dark OFF → #4B5563 (visible slate), Light OFF → #D1D5DB (neutral gray),
- * ON → primary color.
- */
 @Composable
 fun radafiqSwitchColors() = SwitchDefaults.colors(
-    uncheckedTrackColor = if (LocalRadafiqDarkTheme.current) Color(0xFF4B5563) else Color(0xFFD1D5DB),
-    uncheckedThumbColor = if (LocalRadafiqDarkTheme.current) Color(0xFFE0E0E0) else Color.White,
+    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+    uncheckedThumbColor = MaterialTheme.colorScheme.outline,
     checkedTrackColor = MaterialTheme.colorScheme.primary,
     checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
 )
@@ -182,9 +202,17 @@ private fun appStyle(
 }
 
 private val RadafiqTypography = Typography(
-    headlineLarge = appStyle(BaseTypography.headlineLarge, FontWeight.Bold, 0.01f),
-    headlineMedium = appStyle(BaseTypography.headlineMedium, FontWeight.Bold, 0.005f),
-    headlineSmall = appStyle(BaseTypography.headlineSmall, FontWeight.SemiBold, 0.01f),
+    displaySmall = appStyle(BaseTypography.displaySmall, FontWeight.SemiBold, -0.8f),
+    headlineLarge = BaseTypography.headlineLarge.copy(
+        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, fontSize = 38.sp,
+        lineHeight = 42.sp, letterSpacing = (-1.5).sp
+    ),
+    headlineMedium = BaseTypography.headlineMedium.copy(
+        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, letterSpacing = (-0.8).sp
+    ),
+    headlineSmall = BaseTypography.headlineSmall.copy(
+        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Medium, letterSpacing = (-0.45).sp
+    ),
     titleLarge = appStyle(BaseTypography.titleLarge, FontWeight.SemiBold, 0.01f),
     titleMedium = appStyle(BaseTypography.titleMedium, FontWeight.SemiBold, 0.01f),
     titleSmall = appStyle(BaseTypography.titleSmall, FontWeight.Medium, 0.01f),
@@ -197,11 +225,11 @@ private val RadafiqTypography = Typography(
 )
 
 private val RadafiqShapes = Shapes(
-    extraSmall = RoundedCornerShape(12.dp),
-    small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(16.dp),
+    extraSmall = RoundedCornerShape(6.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(14.dp),
     large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(24.dp)
+    extraLarge = RoundedCornerShape(26.dp)
 )
 
 @Composable
@@ -219,7 +247,7 @@ fun RadafiqTheme(
             controller.isAppearanceLightStatusBars = !useDarkTheme
             controller.isAppearanceLightNavigationBars = !useDarkTheme
 
-            val windowBg = if (useDarkTheme) 0xFF0A0A0A.toInt() else 0xFFF5F3F0.toInt()
+            val windowBg = (if (useDarkTheme) DarkBg else LightBg).toArgb()
             window.decorView.setBackgroundColor(windowBg)
         }
     }
@@ -236,8 +264,7 @@ fun RadafiqTheme(
 
 @Composable
 fun radafiqSolidBg(): Color {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-    return if (useDarkTheme) DarkBg else LightBg
+    return MaterialTheme.colorScheme.background
 }
 
 @Composable
@@ -248,44 +275,11 @@ fun Modifier.radafiqScrollBackground(): Modifier {
 
 @Composable
 fun RadafiqBackground(content: @Composable () -> Unit) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-    val solidBase = if (useDarkTheme) DarkBg else LightBg
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(solidBase)
-    ) {
-        RadafiqBackdrop()
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = solidBase,
-            content = content
-        )
-    }
-}
-
-@Composable
-private fun RadafiqBackdrop() {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-    // Very subtle radial glows — removed the heavy glass-backdrop aesthetic
-    val glow1 = AccentCobalt.copy(alpha = if (useDarkTheme) 0.06f else 0.03f)
-    val glow2 = AccentTeal.copy(alpha = if (useDarkTheme) 0.04f else 0.02f)
-
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        drawCircle(
-            color = glow1,
-            radius = size.minDimension * 0.35f,
-            center = Offset(size.width * 0.12f, size.height * 0.06f),
-            style = Fill
-        )
-        drawCircle(
-            color = glow2,
-            radius = size.minDimension * 0.25f,
-            center = Offset(size.width * 0.85f, size.height * 0.90f),
-            style = Fill
-        )
-    }
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+        content = content
+    )
 }
 
 // ── Layout utilities (unchanged in structure, kept for reference) ─────────
@@ -356,7 +350,7 @@ fun ResponsiveTwoPane(
 @Composable
 fun PageHeader(
     title: String,
-    subtitle: String,
+    subtitle: String = "",
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null
 ) {
@@ -366,31 +360,24 @@ fun PageHeader(
             Column {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.semantics { heading() }
                 )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp),
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
             }
         },
         trailing = trailing
     )
 }
 
-// ── Reusable components — NEW WARM MODERN FINANCIAL STYLING ───────────────
-
-/**
- * Elevated card with solid surface, subtle shadow, no border.
- * Replaces the old glass-morphism card (semi-transparent bg + border).
- */
 @Composable
 fun FlowCard(
     modifier: Modifier = Modifier,
@@ -398,157 +385,50 @@ fun FlowCard(
     verticalPadding: Dp = 12.dp,
     content: @Composable () -> Unit
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-
-    Card(
+    val colors = MaterialTheme.colorScheme
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.small,
-        colors = CardDefaults.cardColors(
-            containerColor = if (useDarkTheme) DarkSurface else LightSurface,
-            contentColor = MaterialTheme.colorScheme.onSurface
-        ),
-        elevation = CardDefaults.cardElevation(
-            defaultElevation = 4.dp
-        )
+        shape = MaterialTheme.shapes.medium,
+        color = colors.surface,
+        contentColor = colors.onSurface,
+        border = BorderStroke(1.dp, lerp(colors.outlineVariant, accentColor, 0.12f))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = verticalPadding)
+                .padding(horizontal = 16.dp, vertical = verticalPadding)
         ) {
             content()
         }
     }
 }
 
-/**
- * Hero panel for prominent financial metrics (Outstanding Balance).
- * Solid primary container background, elevated, no decorative circles.
- */
-@Composable
-fun HeroPanel(
-    title: String,
-    amount: String,
-    subtitle: String,
-    modifier: Modifier = Modifier
-) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = if (useDarkTheme)
-                DarkSurface
-            else
-                Color(0xFFEEF2FF),
-            contentColor = MaterialTheme.colorScheme.onSurface
-        ),
-        elevation = CardDefaults.cardElevation(
-            defaultElevation = 6.dp
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 22.dp, vertical = 24.dp)
-        ) {
-            GradientText(
-                text = title,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontWeight = FontWeight.SemiBold
-                ),
-                animationSpeedMs = 4000
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = amount,
-                style = MaterialTheme.typography.headlineLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
-/**
- * HeroPanel overload that accepts a raw [Double] with animated count-up.
- */
 @Composable
 fun HeroPanel(
     title: String,
     amountValue: Double,
     subtitle: String,
-    modifier: Modifier = Modifier,
-    animationKey: Any = Unit
+    modifier: Modifier = Modifier
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-    val animatable = remember(animationKey) { Animatable(0f) }
-    var hasAnimated by rememberSaveable(animationKey) { mutableStateOf(false) }
-    LaunchedEffect(animationKey, amountValue) {
-        if (!hasAnimated) {
-            hasAnimated = true
-            animatable.snapTo(0f)
-            animatable.animateTo(
-                targetValue = amountValue.toFloat(),
-                animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing)
-            )
-        } else {
-            animatable.snapTo(amountValue.toFloat())
-        }
-    }
-
-    Card(
+    val dark = LocalRadafiqDarkTheme.current
+    val detailColor = Color(0xFFD0D0D0)
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = if (useDarkTheme)
-                DarkSurface
-            else
-                Color(0xFFEEF2FF),
-            contentColor = MaterialTheme.colorScheme.onSurface
-        ),
-        elevation = CardDefaults.cardElevation(
-            defaultElevation = 6.dp
-        )
+        shape = MaterialTheme.shapes.large,
+        color = if (dark) Color(0xFF151515) else Color.Black,
+        contentColor = Color.White,
+        border = if (dark) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 22.dp, vertical = 24.dp)
+            modifier = Modifier.padding(horizontal = 22.dp, vertical = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            GradientText(
-                text = title,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontWeight = FontWeight.SemiBold
-                ),
-                animationSpeedMs = 4000
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = formatMoney(animatable.value.toDouble()),
-                style = MaterialTheme.typography.headlineLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(title, style = MaterialTheme.typography.labelLarge, color = detailColor)
+            val amountStyle = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum")
+            Text(formatMoney(amountValue), style = amountStyle)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = detailColor)
+            }
         }
     }
 }
@@ -818,37 +698,24 @@ fun EmptyState(
     subtitle: String,
     modifier: Modifier = Modifier
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        Card(
-            shape = MaterialTheme.shapes.medium,
-            colors = CardDefaults.cardColors(
-                containerColor = if (useDarkTheme) DarkSurface else LightSurface
-            ),
-            elevation = CardDefaults.cardElevation(
-                defaultElevation = 2.dp
-            )
+    val colors = MaterialTheme.colorScheme
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = colors.surfaceContainerLow,
+            shape = MaterialTheme.shapes.large,
+            border = BorderStroke(1.dp, colors.outlineVariant)
         ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                LedgerIconTile(Icons.AutoMirrored.Outlined.ReceiptLong)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                }
             }
         }
     }
@@ -912,16 +779,14 @@ fun Modifier.bounceClick(
 
 // ── Money formatting & date utilities ─────────────────────────────────────
 
-fun formatMoney(value: Double): String {
-    val formatter = java.text.NumberFormat.getNumberInstance(java.util.Locale("en", "IN"))
-    formatter.minimumFractionDigits = 2
-    formatter.maximumFractionDigits = 2
-    return "₹${formatter.format(value)}"
-}
+private fun newMoneyFormatter(): NumberFormat =
+    NumberFormat.getNumberInstance(Locale.forLanguageTag("en-IN")).apply {
+        minimumFractionDigits = 2
+        maximumFractionDigits = 2
+    }
 
-/**
- * Displays a currency value with a smooth count-up animation whenever [value] changes.
- */
+fun formatMoney(value: Double): String = "₹${newMoneyFormatter().format(value)}"
+
 @Composable
 fun AnimatedMoney(
     value: Double,
@@ -930,30 +795,40 @@ fun AnimatedMoney(
     fontWeight: FontWeight? = null,
     maxLines: Int = 1,
     modifier: Modifier = Modifier,
-    animationKey: Any = Unit
+    animationKey: Any = Unit,
+    animateChanges: Boolean = false
 ) {
-    val animatable = remember(animationKey) { Animatable(0f) }
-    var hasAnimated by rememberSaveable(animationKey) { mutableStateOf(false) }
+    val formatter = remember { newMoneyFormatter() }
+    var displayedValue by rememberSaveable(animationKey) { mutableDoubleStateOf(0.0) }
+
     LaunchedEffect(animationKey, value) {
-        if (!hasAnimated) {
-            hasAnimated = true
-            animatable.snapTo(0f)
-            animatable.animateTo(
-                targetValue = value.toFloat(),
-                animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing)
-            )
-        } else {
-            animatable.snapTo(value.toFloat())
+        val start = displayedValue
+        if (start == value) return@LaunchedEffect
+
+        if ((start == 0.0 || animateChanges) && start.isFinite() && value.isFinite()) {
+            animate(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = if (start == 0.0) 850 else 440,
+                    easing = LinearOutSlowInEasing
+                )
+            ) { progress, _ ->
+                displayedValue = start * (1.0 - progress) + value * progress
+            }
         }
+        displayedValue = value
     }
+
+    val accessibleAmount = remember(value, formatter) { AnnotatedString("₹${formatter.format(value)}") }
     Text(
-        text = formatMoney(animatable.value.toDouble()),
-        style = style,
+        text = "₹${formatter.format(displayedValue)}",
+        style = style.copy(fontFeatureSettings = "tnum"),
         color = color,
         fontWeight = fontWeight,
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier
+        modifier = modifier.clearAndSetSemantics { text = accessibleAmount }
     )
 }
 
@@ -974,10 +849,10 @@ fun parseDisplayDate(display: String): String {
 }
 
 @Composable
-fun incomingColor(): Color = AccentTeal
+fun incomingColor(): Color = MaterialTheme.colorScheme.primary
 
 @Composable
-fun outgoingColor(): Color = AccentOrange
+fun outgoingColor(): Color = MaterialTheme.colorScheme.tertiary
 
 @Composable
 fun accountAccent(accountKind: com.radafiq.data.models.AccountKind): Color {

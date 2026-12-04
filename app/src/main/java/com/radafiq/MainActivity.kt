@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -48,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -67,6 +69,7 @@ import com.radafiq.data.security.AppSecurityRepository
 import com.radafiq.data.settings.AppSettingsRepository
 import com.radafiq.security.BiometricAuthManager
 import com.radafiq.ui.AccountDetailScreen
+import com.radafiq.ui.OperationConfirmation
 import com.radafiq.ui.AddPaymentScreen
 import com.radafiq.ui.AddTransactionScreen
 import com.radafiq.ui.AppLockScreen
@@ -82,17 +85,27 @@ import com.radafiq.ui.SettingsScreen
 import com.radafiq.ui.ShimmerLoadingScreen
 import com.radafiq.viewmodel.MainViewModel
 import com.radafiq.data.ConnectivityMonitor
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.firebase.auth.FirebaseAuth
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 class MainActivity : FragmentActivity() {
+    private enum class DriveAction(val label: String, val progress: String) {
+        BACKUP("backup", "Uploading to Google Drive…"),
+        RESTORE("restore", "Downloading from Google Drive…")
+    }
+
     private var externalDocumentFlowInProgress = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -164,16 +177,17 @@ class MainActivity : FragmentActivity() {
 
         // Google Drive backup state
         var driveStatusMessage by rememberSaveable { mutableStateOf("") }
-        var driveOperationInProgress by rememberSaveable { mutableStateOf(false) }
-        // Tracks what action to perform after sign-in: "backup" or "restore"
-        var pendingDriveAction by rememberSaveable { mutableStateOf("") }
+        var driveWorkInProgress by remember { mutableStateOf(false) }
+        var pendingDriveAction by rememberSaveable { mutableStateOf<DriveAction?>(null) }
+        var pendingDriveUserId by rememberSaveable { mutableStateOf<String?>(null) }
+        val driveOperationInProgress = driveWorkInProgress || pendingDriveAction != null
         val driveBackupRepository = remember { DriveBackupRepository() }
 
         // Google Sign-In for profile setup
         var profileGoogleSignInInProgress by remember { mutableStateOf(false) }
         var pendingProfileCallback by remember { mutableStateOf<((String, String, String, String) -> Unit)?>(null) }
         // Shows a "Restoring from Drive..." overlay after sign-in
-        var loginRestoreInProgress by rememberSaveable { mutableStateOf(false) }
+        var loginRestoreInProgress by remember { mutableStateOf(false) }
         // Error message shown on the profile setup screen (e.g. sign-in failed)
         var profileSignInErrorMessage by remember { mutableStateOf("") }
         suspend fun signInWithGoogle(onSuccess: suspend (CredentialManagerHelper.SignInResult) -> Unit) {
@@ -207,8 +221,11 @@ class MainActivity : FragmentActivity() {
                 mainViewModel.reinitialize()
                 profileRepository.observeCurrentUserProfile()
 
-                onSuccess(signInResult)
-                loginRestoreInProgress = false
+                try {
+                    onSuccess(signInResult)
+                } finally {
+                    loginRestoreInProgress = false
+                }
             }.onFailure { e ->
                 profileGoogleSignInInProgress = false
                 loginRestoreInProgress = false
@@ -256,8 +273,6 @@ class MainActivity : FragmentActivity() {
             securityRepository.restoreSettings(extractNestedMap(payload.settings["security"]))
             if (keepUnlocked) securityRepository.unlock()
         }
-
-        // Auto-restore from Drive is handled in signInWithGoogle() via mainViewModel.restoreFromJson()
 
         fun exportBackupToFile(uri: Uri) {
             coroutineScope.launch {
@@ -310,120 +325,161 @@ class MainActivity : FragmentActivity() {
 
         // â”€â”€ Google Drive helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-        suspend fun performDriveBackup(token: String) {
-            driveOperationInProgress = true
-            driveStatusMessage = "Uploading to Google Drive..."
-            mainViewModel.updateDriveOperationMessage("Backing up to Google Drive...")
-            try {
-                driveStatusMessage = runCatching {
-                    withTimeout(60_000L) {
-                        withContext(Dispatchers.IO) {
-                            val payload = mainViewModel.exportBackup(
-                                profile = profileRepository.exportProfileMap(),
-                                settings = mapOf(
-                                    "app" to settingsRepository.exportSettings(),
-                                    "security" to securityRepository.exportSettings()
+        suspend fun performDriveAction(action: DriveAction, userId: String, token: String) {
+            mainViewModel.withDriveOperation(action.progress) {
+                check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                    "The signed-in account changed. Start the Drive operation again."
+                }
+                driveStatusMessage = action.progress
+                when (action) {
+                    DriveAction.BACKUP -> {
+                        withTimeout(60_000L) {
+                            withContext(Dispatchers.IO) {
+                                val payload = mainViewModel.exportBackup(
+                                    profile = profileRepository.exportProfileMap(),
+                                    settings = mapOf(
+                                        "app" to settingsRepository.exportSettings(),
+                                        "security" to securityRepository.exportSettings()
+                                    )
                                 )
-                            )
-                            val json = BackupJsonSerializer.toJson(payload)
-                            driveBackupRepository.uploadBackup(token, json).getOrThrow()
+                                check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                                    "The signed-in account changed."
+                                }
+                                driveBackupRepository.uploadBackup(token, BackupJsonSerializer.toJson(payload)).getOrThrow()
+                            }
                         }
+                        mainViewModel.recordDriveBackupCompleted()
+                        driveStatusMessage = "Backup uploaded to Google Drive."
                     }
-                    mainViewModel.recordDriveBackupCompleted()
-                    "Backup uploaded to Google Drive."
-                }.getOrElse { "Drive backup failed: ${it.localizedMessage ?: "unknown error"}" }
-            } finally {
-                driveOperationInProgress = false
-                mainViewModel.finishDriveOperation()
+                    DriveAction.RESTORE -> {
+                        val json = withTimeout(60_000L) {
+                            withContext(Dispatchers.IO) {
+                                driveBackupRepository.downloadLatestBackup(token).getOrThrow()
+                            }
+                        }
+                        check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                            "The signed-in account changed."
+                        }
+                        driveStatusMessage = "Applying restored data…"
+                        mainViewModel.updateDriveOperationMessage(driveStatusMessage)
+                        mainViewModel.suppressNextBackups(3)
+                        restoreBackupJson(json, securityRepository.state.value.isUnlocked)
+                        mainViewModel.recordDriveRestoreCompleted()
+                        driveStatusMessage = "Backup restored from Google Drive."
+                    }
+                }
             }
         }
 
-        suspend fun performDriveRestore(token: String) {
-            val keepUnlocked = securityState.isUnlocked
-            driveOperationInProgress = true
-            driveStatusMessage = "Downloading from Google Drive..."
-            mainViewModel.updateDriveOperationMessage("Restoring from Google Drive...")
-            try {
-                // Step 1: download JSON with a timeout â€” this is the network-bound part
-                val json = runCatching {
-                    withTimeout(60_000L) {
-                        withContext(Dispatchers.IO) {
-                            driveBackupRepository.downloadLatestBackup(token).getOrThrow()
-                        }
-                    }
-                }.getOrElse { e ->
-                    driveStatusMessage = "Drive restore failed: ${e.localizedMessage ?: "download error"}"
-                    return
-                }
-
-                // Step 2: restore into Firestore â€” no timeout, let it complete fully
-                driveStatusMessage = "Restoring data..."
-                mainViewModel.updateDriveOperationMessage("Applying restored Drive data...")
-                runCatching {
-                    mainViewModel.suppressNextBackups(3)
-                    restoreBackupJson(json, keepUnlocked)
-                }.onFailure { e ->
-                    driveStatusMessage = "Drive restore failed: ${e.localizedMessage ?: "restore error"}"
-                    return
-                }
-
-                mainViewModel.recordDriveRestoreCompleted()
-                driveStatusMessage = "Backup restored from Google Drive."
-            } finally {
-                driveOperationInProgress = false
-                mainViewModel.finishDriveOperation()
-            }
-        }
-
-        fun launchDriveAction(action: String) {
-            if (driveOperationInProgress || pendingDriveAction.isNotBlank()) {
-                return
-            }
-            pendingDriveAction = action
-            driveOperationInProgress = true
-            val msg = if (action == "backup") "Preparing Google Drive backup..." else "Preparing Google Drive restore..."
-            driveStatusMessage = msg
-            mainViewModel.beginDriveOperation(msg)
+        fun runDriveWork(action: DriveAction, work: suspend () -> Unit) {
+            driveWorkInProgress = true
             coroutineScope.launch {
                 try {
-                    val token = CredentialManagerHelper.fetchDriveToken(applicationContext)
-                    if (token != null) {
-                        when (action) {
-                            "backup" -> performDriveBackup(token)
-                            "restore" -> performDriveRestore(token)
-                        }
-                    } else {
-                        // No Google account on device — try signing in interactively
-                        val signInResult = CredentialManagerHelper.signIn(activityContext)
-                        signInResult.onSuccess { result ->
-                            if (!result.firebaseUid.isNullOrBlank()) {
-                                LocalIdentityRepository.setIdentityFromFirebaseUid(result.firebaseUid, applicationContext)
-                                settingsRepository.reloadForCurrentUser()
-                                mainViewModel.reinitialize()
-                                profileRepository.observeCurrentUserProfile()
-                            }
-                            val driveToken = CredentialManagerHelper.fetchDriveToken(applicationContext, result.email)
-                            if (driveToken != null) {
-                                when (action) {
-                                    "backup" -> performDriveBackup(driveToken)
-                                    "restore" -> performDriveRestore(driveToken)
-                                }
-                            } else {
-                                driveStatusMessage = "Could not obtain Drive access. Please sign in with Google again."
-                            }
-                        }.onFailure { e ->
-                            driveStatusMessage = "Sign-in cancelled or failed: ${e.localizedMessage ?: "unknown error"}"
-                        }
+                    work()
+                } catch (_: TimeoutCancellationException) {
+                    driveStatusMessage = "Drive ${action.label} timed out. Try again."
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiException) {
+                    driveStatusMessage = when (e.statusCode) {
+                        CommonStatusCodes.NETWORK_ERROR -> "Drive access failed. Check your connection and try again."
+                        CommonStatusCodes.DEVELOPER_ERROR -> "Drive access failed for this app build. Check its Google OAuth registration."
+                        else -> "Drive access failed. Check your Google account on this device and try again."
                     }
+                } catch (e: Exception) {
+                    driveStatusMessage = "Drive ${action.label} failed. ${e.localizedMessage ?: "Try again."}"
                 } finally {
-                    pendingDriveAction = ""
-                    driveOperationInProgress = false
-                    mainViewModel.finishDriveOperation()
+                    driveWorkInProgress = false
                 }
             }
         }
 
-        // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        val driveConsentLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) { result ->
+            val action = pendingDriveAction
+            val userId = pendingDriveUserId
+            pendingDriveAction = null
+            pendingDriveUserId = null
+            if (action != null && userId != null) {
+                if (result.resultCode != RESULT_OK) {
+                    driveStatusMessage = "Drive access was cancelled. Tap again to grant access."
+                } else {
+                    runDriveWork(action) {
+                        val authorization = CredentialManagerHelper.readDriveAccessResult(activityContext, result.data)
+                        val token = CredentialManagerHelper.driveToken(authorization)
+                        if (token == null) {
+                            driveStatusMessage = "Drive permission was declined. Try again to grant access."
+                        } else {
+                            performDriveAction(action, userId, token)
+                        }
+                    }
+                }
+            }
+        }
+
+        fun launchDriveAction(action: DriveAction) {
+            if (driveWorkInProgress || pendingDriveAction != null) return
+            val user = FirebaseAuth.getInstance().currentUser
+            val email = user?.email
+            if (user == null || email.isNullOrBlank()) {
+                driveStatusMessage = "Sign in with Google from Edit profile to use Drive backups."
+                return
+            }
+            driveStatusMessage = "Checking Drive access…"
+            runDriveWork(action) {
+                val authorization = withTimeout(30_000L) {
+                    CredentialManagerHelper.requestDriveAccess(activityContext, email)
+                }
+                val resolution = authorization.pendingIntent
+                val token = CredentialManagerHelper.driveToken(authorization)
+                when {
+                    resolution != null -> {
+                        pendingDriveAction = action
+                        pendingDriveUserId = user.uid
+                        driveStatusMessage = "Waiting for Google Drive permission…"
+                        try {
+                            driveConsentLauncher.launch(IntentSenderRequest.Builder(resolution.intentSender).build())
+                        } catch (e: Exception) {
+                            pendingDriveAction = null
+                            pendingDriveUserId = null
+                            throw e
+                        }
+                    }
+                    token != null -> performDriveAction(action, user.uid, token)
+                    else -> driveStatusMessage = "Drive permission was declined. Try again to grant access."
+                }
+            }
+        }
+
+        suspend fun restorePreviouslyAuthorizedDriveBackup(accountEmail: String) {
+            try {
+                mainViewModel.withDriveOperation("Checking Google Drive backup…") {
+                    withTimeout(60_000L) {
+                        val token = CredentialManagerHelper.fetchDriveToken(applicationContext, accountEmail)
+                            ?: return@withTimeout
+                        val json = withContext(Dispatchers.IO) {
+                            driveBackupRepository.downloadLatestBackup(token).getOrThrow()
+                        }
+                        mainViewModel.restoreFromJson(
+                            json = json,
+                            profileRepo = profileRepository,
+                            settingsRepo = settingsRepository,
+                            securityRepo = securityRepository
+                        )
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                profileSignInErrorMessage = "Signed in. Drive restore timed out and can be retried in Settings."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = e.localizedMessage.orEmpty()
+                if (!message.contains("No Google Drive backup", ignoreCase = true)) {
+                    profileSignInErrorMessage = "Signed in. Drive restore failed and can be retried in Settings."
+                }
+            }
+        }
 
         val exportBackupLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.CreateDocument("application/json")
@@ -436,12 +492,19 @@ class MainActivity : FragmentActivity() {
             }
         }
 
+        val importConfirmation = remember { OperationConfirmation() }
         val importBackupLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenDocument()
         ) { uri ->
             externalDocumentFlowInProgress = false
             if (uri != null) {
-                importBackupFromFile(uri)
+                backupStatusMessage = ""
+                importConfirmation.request(
+                    "Import backup file?",
+                    "This file can replace matching ledger records, your profile, and app settings.",
+                    "Import backup",
+                    destructive = true
+                ) { importBackupFromFile(uri) }
             } else {
                 backupStatusMessage = "Backup import cancelled."
             }
@@ -511,7 +574,57 @@ class MainActivity : FragmentActivity() {
             }
         }
 
+        var settingsBiometricPrompt by remember { mutableStateOf<BiometricPrompt?>(null) }
+        DisposableEffect(Unit) {
+            onDispose {
+                val prompt = settingsBiometricPrompt
+                settingsBiometricPrompt = null
+                prompt?.cancelAuthentication()
+            }
+        }
+
+        fun changeBiometricUnlock(enabled: Boolean) {
+            val security = securityRepository.state.value
+            if (
+                settingsBiometricPrompt != null || !security.hasPasscode || !security.isUnlocked ||
+                security.biometricEnabled == enabled
+            ) return
+            if (!biometricAuthManager.canAuthenticate(this@MainActivity, allowDeviceCredential = false)) {
+                showSnackbar("A device biometric is required. Check fingerprint enrollment in Android Settings.")
+                return
+            }
+            val userId = LocalIdentityRepository.userId(applicationContext)
+            settingsBiometricPrompt = biometricAuthManager.authenticate(
+                activity = this@MainActivity,
+                title = if (enabled) "Turn on biometric unlock" else "Turn off biometric unlock",
+                subtitle = "Confirm this change with your device biometrics.",
+                allowDeviceCredential = false,
+                onSuccess = {
+                    if (settingsBiometricPrompt != null) {
+                        settingsBiometricPrompt = null
+                        val current = securityRepository.state.value
+                        if (
+                            LocalIdentityRepository.userId(applicationContext) == userId &&
+                            current.hasPasscode && current.isUnlocked &&
+                            current.biometricEnabled == security.biometricEnabled
+                        ) {
+                            securityRepository.setBiometricEnabled(enabled)
+                        }
+                    }
+                },
+                onFailure = { message ->
+                    if (settingsBiometricPrompt != null) {
+                        settingsBiometricPrompt = null
+                        showSnackbar(message)
+                    }
+                }
+            )
+        }
+
         RadafiqTheme(themeMode = settingsState.themeMode) {
+            if (!profileState.isLoading && !needsProfileSetup && !needsSecuritySetup && !requiresUnlock) {
+                importConfirmation.Dialog()
+            }
             Scaffold(
                 snackbarHost = {
                     SnackbarHost(
@@ -611,30 +724,7 @@ class MainActivity : FragmentActivity() {
                                     }
                                 }
                                 signInWithGoogle { signInResult ->
-                                    // Restore from Drive after sign-in
-                                    val token = CredentialManagerHelper.fetchDriveToken(applicationContext, signInResult.email)
-                                    if (token != null) {
-                                        val restoreResult = runCatching {
-                                            withTimeout(60_000L) {
-                                                val json = withContext(Dispatchers.IO) {
-                                                    driveBackupRepository.downloadLatestBackup(token).getOrThrow()
-                                                }
-                                                mainViewModel.restoreFromJson(
-                                                    json = json,
-                                                    profileRepo = profileRepository,
-                                                    settingsRepo = settingsRepository,
-                                                    securityRepo = securityRepository
-                                                )
-                                            }
-                                        }
-                                        restoreResult.onFailure { e ->
-                                            val message = e.localizedMessage.orEmpty()
-                                            if (!message.contains("No Google Drive backup", ignoreCase = true)) {
-                                                profileSignInErrorMessage =
-                                                    "Signed in, but Drive restore failed: ${message.ifBlank { "network timeout" }}"
-                                            }
-                                        }
-                                    }
+                                    restorePreviouslyAuthorizedDriveBackup(signInResult.email)
                                 }
                             }
                         },
@@ -742,7 +832,6 @@ class MainActivity : FragmentActivity() {
                                 navController = navController,
                                 selectedAccountIds = settingsState.selectedAccountIds,
                                 profileName = profile?.displayName.orEmpty(),
-                                photoUrl = profile?.photoUrl.orEmpty(),
                                 vm = mainViewModel,
                                 settingsState = settingsState,
                                 profile = profile,
@@ -755,7 +844,7 @@ class MainActivity : FragmentActivity() {
                                 onThemeModeSelected = settingsRepository::setThemeMode,
                                 onAccountSelectionChanged = settingsRepository::setAccountSelected,
                                 onLockEnabledChanged = securityRepository::setLockEnabled,
-                                onBiometricEnabledChanged = securityRepository::setBiometricEnabled,
+                                onBiometricEnabledChanged = ::changeBiometricUnlock,
                                 onEditProfile = { navController.navigate("profile") },
                                 onOpenSecuritySetup = { navController.navigate("securitySetup") },
                                 onBackupToDrive = {
@@ -785,8 +874,8 @@ class MainActivity : FragmentActivity() {
                                         backupStatusMessage = "Unable to open import dialog: ${throwable.localizedMessage ?: "unknown error"}"
                                     }
                                 },
-                                onDriveBackup = { launchDriveAction("backup") },
-                                onDriveRestore = { launchDriveAction("restore") },
+                                onDriveBackup = { launchDriveAction(DriveAction.BACKUP) },
+                                onDriveRestore = { launchDriveAction(DriveAction.RESTORE) },
                                 isDriveOperationInProgress = driveOperationInProgress,
                                 driveBackupStatusMessage = driveStatusMessage,
                                 onLogout = {
@@ -922,28 +1011,7 @@ class MainActivity : FragmentActivity() {
                                             }
                                         }
                                         signInWithGoogle { signInResult ->
-                                            // Restore from Drive after sign-in (same as login flow)
-                                            val token = CredentialManagerHelper.fetchDriveToken(applicationContext, signInResult.email)
-                                            if (token != null) {
-                                                runCatching {
-                                                    withTimeout(60_000L) {
-                                                        val json = withContext(Dispatchers.IO) {
-                                                            driveBackupRepository.downloadLatestBackup(token).getOrThrow()
-                                                        }
-                                                        mainViewModel.restoreFromJson(
-                                                            json = json,
-                                                            profileRepo = profileRepository,
-                                                            settingsRepo = settingsRepository,
-                                                            securityRepo = securityRepository
-                                                        )
-                                                    }
-                                                }.onFailure { e ->
-                                                    val message = e.localizedMessage.orEmpty()
-                                                    if (!message.contains("No Google Drive backup", ignoreCase = true)) {
-                                                        android.util.Log.w("ProfileSignIn", "Drive restore after profile sign-in failed: $message")
-                                                    }
-                                                }
-                                            }
+                                            restorePreviouslyAuthorizedDriveBackup(signInResult.email)
                                         }
                                     }
                                 },
@@ -962,10 +1030,8 @@ class MainActivity : FragmentActivity() {
                         ) {
                             if (securityState.hasPasscode) {
                                 ChangePasscodeScreen(
-                                    biometricAvailable = biometricAvailable,
-                                    biometricEnabled = securityState.biometricEnabled,
                                     currentRecoveryQuestion = securityState.recoveryQuestion,
-                                    onSave = { currentPasscode, newPasscode, recoveryQuestion, recoveryAnswer, enableBiometric ->
+                                    onSave = { currentPasscode, newPasscode, recoveryQuestion, recoveryAnswer ->
                                         val updated = securityRepository.updatePasscode(
                                             currentPasscode = currentPasscode,
                                             newPasscode = newPasscode,
@@ -973,7 +1039,6 @@ class MainActivity : FragmentActivity() {
                                             recoveryAnswer = recoveryAnswer
                                         )
                                         if (updated) {
-                                            securityRepository.setBiometricEnabled(enableBiometric)
                                             securityRepository.unlock()
                                             navController.popBackStack()
                                         }
@@ -1019,7 +1084,7 @@ class MainActivity : FragmentActivity() {
                                 onThemeModeSelected = settingsRepository::setThemeMode,
                                 onAccountSelectionChanged = settingsRepository::setAccountSelected,
                                 onLockEnabledChanged = securityRepository::setLockEnabled,
-                                onBiometricEnabledChanged = securityRepository::setBiometricEnabled,
+                                onBiometricEnabledChanged = ::changeBiometricUnlock,
                                 onEditProfile = { navController.navigate("profile") },
                                 onOpenSecuritySetup = { navController.navigate("securitySetup") },
                                 onBackupToDrive = {
@@ -1049,8 +1114,8 @@ class MainActivity : FragmentActivity() {
                                         backupStatusMessage = "Unable to open import dialog: ${throwable.localizedMessage ?: "unknown error"}"
                                     }
                                 },
-                                onDriveBackup = { launchDriveAction("backup") },
-                                onDriveRestore = { launchDriveAction("restore") },
+                                onDriveBackup = { launchDriveAction(DriveAction.BACKUP) },
+                                onDriveRestore = { launchDriveAction(DriveAction.RESTORE) },
                                 isDriveOperationInProgress = driveOperationInProgress,
                                 driveBackupStatusMessage = driveStatusMessage,
                                 onLogout = {
