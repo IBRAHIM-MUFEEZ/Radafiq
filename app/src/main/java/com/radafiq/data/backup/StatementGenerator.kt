@@ -1,6 +1,7 @@
 package com.radafiq.data.backup
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
@@ -9,7 +10,9 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.core.content.FileProvider
 import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
@@ -17,10 +20,12 @@ import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.AccountKind
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import kotlin.coroutines.coroutineContext
 
 internal data class StatementStyle(
     val background: Int,
@@ -38,6 +43,11 @@ internal data class StatementStyle(
     val headline: Typeface
 )
 
+internal enum class StatementFormat(val mimeType: String) {
+    PDF("application/pdf"),
+    PNG("image/png")
+}
+
 internal class StatementGenerator(
     private val context: Context,
     private val statementStyle: StatementStyle
@@ -45,17 +55,24 @@ internal class StatementGenerator(
     suspend fun generateStatement(
         customer: CustomerSummary,
         generatedByName: String = "Radafiq User",
+        format: StatementFormat = StatementFormat.PDF,
         includeSettled: Boolean = true,
         includeEmiDetails: Boolean = true,
         includeSettlementHistory: Boolean = true,
         includeSavingsDetails: Boolean = true,
         settlementHistory: List<CustomerSettlementEntry>? = null,
         savingsEntries: List<SavingsEntry>? = null
-    ): Result<Uri> {
+    ): Result<List<Uri>> {
         return withContext(Dispatchers.IO) {
             runCatching {
                 val regular = statementStyle.body
                 val bold = statementStyle.emphasis
+                val safeName = customer.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
+                    .trim('_', '.').take(60).ifBlank { "customer" }
+                val statements = File(context.cacheDir, "statements")
+                check(statements.isDirectory || statements.mkdirs() || statements.isDirectory) {
+                    "Could not prepare statement storage."
+                }
 
                 val pdfDocument = PdfDocument()
                 val pageWidth  = 595
@@ -68,6 +85,17 @@ internal class StatementGenerator(
                 var canvas = page.canvas
 
                 canvas.drawColor(statementStyle.background)
+
+                fun nextPage(): Canvas {
+                    drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
+                    pdfDocument.finishPage(page)
+                    pageNumber++
+                    val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
+                    page = pdfDocument.startPage(pageInfo)
+                    canvas = page.canvas
+                    canvas.drawColor(statementStyle.background)
+                    return canvas
+                }
 
                 yPosition = drawHeader(canvas, customer, pageWidth, 32, regular, bold)
                 yPosition += 18
@@ -111,13 +139,7 @@ internal class StatementGenerator(
                     var yy = y
                     for (group in groups) {
                         if (yy > pageHeight - 110) {
-                            drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                            pdfDocument.finishPage(page)
-                            pageNumber++
-                            val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                            page   = pdfDocument.startPage(newInfo)
-                            canvas = page.canvas
-                            canvas.drawColor(statementStyle.background)
+                            nextPage()
                             yy = 40
                         }
                         yy = if (group.size > 1) {
@@ -149,42 +171,16 @@ internal class StatementGenerator(
                 // EMI schedule
                 val emiTransactions = customer.transactions.filter { it.isEmi }
                 if (includeEmiDetails && emiTransactions.isNotEmpty()) {
-                    // Pre-calculate actual EMI schedule height to prevent overflow past footer.
-                    // The layout constants below match those inside drawEmiSchedule:
-                    //   - 34 = 16 (pre-section gap) + 14 (drawSectionHeader return) + 4 (yPos += 4)
-                    //   - 40 = 32 (headerRowH) + 8 (post-group spacing)
-                    //   - 38 = 36 (rowH) + 2 (row advance)
-                    // Footer area (~44px at page bottom) is reserved separately.
-                    val emiGrouped = emiTransactions.groupBy { it.emiGroupId }
-                    val emiScheduleHeight = 34 + emiGrouped.values.sumOf { txns ->
-                        val sorted = txns.sortedBy { it.emiIndex }
-                        40 + sorted.size * 38
-                    }
-                    if (yPosition > pageHeight - emiScheduleHeight - 44) {
-                        drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                        pdfDocument.finishPage(page)
-                        pageNumber++
-                        val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                        page   = pdfDocument.startPage(newInfo)
-                        canvas = page.canvas
-                        canvas.drawColor(statementStyle.background)
-                        yPosition = 40
-                    }
-                    yPosition += 16
-                    yPosition = drawEmiSchedule(canvas, emiTransactions, pageWidth, yPosition, regular, bold)
+                    yPosition = drawEmiSchedule(
+                        canvas, emiTransactions, pageWidth, pageHeight, yPosition + 16, regular, bold, ::nextPage
+                    )
                 }
 
                 // Settlement history
                 if (includeSettlementHistory && !settlementHistory.isNullOrEmpty()) {
                     yPosition += 12
                     if (yPosition > pageHeight - 160) {
-                        drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                        pdfDocument.finishPage(page)
-                        pageNumber++
-                        val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                        page   = pdfDocument.startPage(newInfo)
-                        canvas = page.canvas
-                        canvas.drawColor(statementStyle.background)
+                        nextPage()
                         yPosition = 40
                     }
                     yPosition = drawSectionHeader(canvas, "Settlement History", pageWidth, yPosition, bold)
@@ -199,13 +195,7 @@ internal class StatementGenerator(
                     val shSepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
                     for (entry in sortedHistory) {
                         if (yPosition > pageHeight - 90) {
-                            drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                            pdfDocument.finishPage(page)
-                            pageNumber++
-                            val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                            page   = pdfDocument.startPage(newInfo)
-                            canvas = page.canvas
-                            canvas.drawColor(statementStyle.background)
+                            nextPage()
                             yPosition = 40
                         }
                         yPosition = drawSettlementHistoryRow(canvas, entry, pageWidth, yPosition, regular, bold, shRowFillPaint, shDatePaint, shNamePaint, shLabelPaint, shSepPaint)
@@ -218,38 +208,86 @@ internal class StatementGenerator(
                 if (includeSavingsDetails && effectiveSavings.isNotEmpty()) {
                     yPosition += 12
                     if (yPosition > pageHeight - 180) {
-                        drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                        pdfDocument.finishPage(page)
-                        pageNumber++
-                        val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                        page   = pdfDocument.startPage(newInfo)
-                        canvas = page.canvas
-                        canvas.drawColor(statementStyle.background)
+                        nextPage()
                         yPosition = 40
                     }
-                    yPosition = drawSavingsSection(canvas, effectiveSavings, pageWidth, pageHeight, yPosition, regular, bold)
+                    drawSavingsSection(canvas, effectiveSavings, pageWidth, pageHeight, yPosition, regular, bold, ::nextPage)
                 }
 
                 drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
                 pdfDocument.finishPage(page)
 
-                val safeName = customer.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
-                    .trim('_', '.').take(60).ifBlank { "customer" }
-                val statements = File(context.cacheDir, "statements")
-                check(statements.isDirectory || statements.mkdirs() || statements.isDirectory) {
-                    "Could not prepare statement storage."
-                }
-                val file = File.createTempFile("statement_${safeName}_", ".pdf", statements)
-                try {
-                    file.outputStream().use(pdfDocument::writeTo)
-                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                } catch (e: Exception) {
-                    file.delete()
-                    throw e
+                val pdf = try {
+                    File.createTempFile("statement_${safeName}_", ".pdf", statements).also { file ->
+                        try {
+                            file.outputStream().use(pdfDocument::writeTo)
+                        } catch (failure: Throwable) {
+                            file.delete()
+                            throw failure
+                        }
+                    }
                 } finally {
                     pdfDocument.close()
                 }
+                shareFiles(pdf, format)
             }
+        }
+    }
+
+    private suspend fun shareFiles(pdf: File, format: StatementFormat): List<Uri> {
+        var files = listOf(pdf)
+        try {
+            if (format == StatementFormat.PNG) files = renderImagePages(pdf)
+            return files.map { file ->
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }
+        } catch (failure: Throwable) {
+            files.forEach { it.delete() }
+            throw failure
+        } finally {
+            if (format == StatementFormat.PNG) pdf.delete()
+        }
+    }
+
+    private suspend fun renderImagePages(pdf: File): List<File> {
+        val descriptor = ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = try {
+            PdfRenderer(descriptor)
+        } catch (failure: Exception) {
+            descriptor.close()
+            throw failure
+        }
+
+        val files = mutableListOf<File>()
+        try {
+            renderer.use {
+                val digits = it.pageCount.toString().length
+                repeat(it.pageCount) { index ->
+                    coroutineContext.ensureActive()
+                    it.openPage(index).use { page ->
+                        // Draw from PDF vectors at three pixels per point (216 dpi).
+                        val bitmap = Bitmap.createBitmap(page.width * 3, page.height * 3, Bitmap.Config.ARGB_8888)
+                        try {
+                            bitmap.eraseColor(statementStyle.background)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            val pageNumber = (index + 1).toString().padStart(digits, '0')
+                            val file = File(pdf.parentFile, "${pdf.nameWithoutExtension}_page-$pageNumber.png")
+                            files.add(file)
+                            file.outputStream().use { stream ->
+                                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                                    "Could not save statement image."
+                                }
+                            }
+                        } finally {
+                            bitmap.recycle()
+                        }
+                    }
+                }
+            }
+            return files
+        } catch (failure: Throwable) {
+            files.forEach { it.delete() }
+            throw failure
         }
     }
 
@@ -649,32 +687,47 @@ internal class StatementGenerator(
         return startY + rowH + 4
     }
 
-    // ── EMI schedule with glass-morphism card styling ──────────────────────────
     private fun drawEmiSchedule(
-        canvas: Canvas,
+        firstCanvas: Canvas,
         emiTransactions: List<CustomerTransaction>,
         pageWidth: Int,
+        pageHeight: Int,
         startY: Int,
         regular: Typeface,
-        bold: Typeface
+        bold: Typeface,
+        nextPage: () -> Canvas
     ): Int {
-        var yPos = drawSectionHeader(canvas, "EMI Schedule", pageWidth, startY, bold)
-        yPos += 4
-
-        val grouped = emiTransactions.groupBy { it.emiGroupId }
+        var canvas = firstCanvas
+        var yPos = startY
+        var needsHeading = true
+        val headerRowH = 32
+        val rowH = 36
+        val pageBottom = pageHeight - 44
+        val sectionHeadingH = 18
+        val maxRowsPerCard = (pageBottom - 40 - sectionHeadingH - headerRowH - 4) / (rowH + 2)
+        val cards = emiTransactions.groupBy { it.emiGroupId }.values.flatMap { transactions ->
+            val sorted = transactions.sortedBy { it.emiIndex }
+            sorted.chunked(maxRowsPerCard).map { rows -> sorted to rows }
+        }
         val cardLeft = 40f
         val cardRight = (pageWidth - 40).toFloat()
 
-        for ((_, txns) in grouped) {
-            val sorted = txns.sortedBy { it.emiIndex }
-            val first  = sorted.first()
+        for ((group, rows) in cards) {
+            val first = group.first()
             val groupName = first.name.substringBefore(" — EMI").ifBlank { first.name }
-            val headerRowH = 32
-            val rowH = 36
+            val groupHeight = headerRowH + rows.size * (rowH + 2) + 4
+            if (yPos + groupHeight + (if (needsHeading) sectionHeadingH else 0) > pageBottom) {
+                canvas = nextPage()
+                yPos = 40
+                needsHeading = true
+            }
+            if (needsHeading) {
+                yPos = drawSectionHeader(canvas, "EMI Schedule", pageWidth, yPos, bold) + 4
+                needsHeading = false
+            }
 
             // Card background for EMI group
             val cardFill = Paint().apply { color = statementStyle.surface }
-            val groupHeight = headerRowH + sorted.size * (rowH + 2) + 4
             val cardTop = yPos.toFloat()
             val cardBot = (yPos + groupHeight).toFloat()
 
@@ -717,10 +770,10 @@ internal class StatementGenerator(
                 textSize = 9f; typeface = regular; color = statementStyle.mutedText
                 textAlign = Paint.Align.RIGHT
             }
-            val paidCount = sorted.count { it.isSettled }
+            val paidCount = group.count { it.isSettled }
             canvas.drawText(groupName, cardLeft + 14f, yPos + 20f, namePaint)
             canvas.drawText(
-                "$paidCount/${sorted.size} paid",
+                "$paidCount/${group.size} paid",
                 cardRight - 14f, yPos + 20f, countPaint
             )
             yPos += headerRowH
@@ -743,7 +796,7 @@ internal class StatementGenerator(
                 textSize = 8f; typeface = bold; textAlign = Paint.Align.RIGHT
             }
 
-            for (tx in sorted) {
+            for (tx in rows) {
                 val statusColor = if (tx.isSettled) statementStyle.primary else statementStyle.warning
                 instAmountPaintRight.color = statusColor
                 instStatusPaintRight.color = statusColor
@@ -869,14 +922,16 @@ internal class StatementGenerator(
     }
 
     private fun drawSavingsSection(
-        canvas: Canvas,
+        firstCanvas: Canvas,
         entries: List<SavingsEntry>,
         pageWidth: Int,
         pageHeight: Int,
         startY: Int,
         regular: Typeface,
-        bold: Typeface
-    ): Int {
+        bold: Typeface,
+        nextPage: () -> Canvas
+    ) {
+        var canvas = firstCanvas
         var yPos = drawSectionHeader(canvas, "Savings Details", pageWidth, startY, bold)
         yPos += 8
 
@@ -901,7 +956,10 @@ internal class StatementGenerator(
         val sepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
 
         for (entry in sorted) {
-            if (yPos > pageHeight - 90) break // prevent overflow (matches other section thresholds)
+            if (yPos > pageHeight - 90) {
+                canvas = nextPage()
+                yPos = drawSectionHeader(canvas, "Savings Details (continued)", pageWidth, 40, bold) + 8
+            }
             val rowH   = 38
             val left   = 40f
             val right  = (pageWidth - 40).toFloat()
@@ -929,7 +987,6 @@ internal class StatementGenerator(
             yPos += rowH + 4
         }
 
-        return yPos
     }
 
     private fun formatMoney(amount: Double): String {
