@@ -43,26 +43,37 @@ import {
 
 const SETTINGS_KEY = 'radafiq_settings';
 
+function readThemeMode(value: unknown): AppSettings['themeMode'] | null {
+  return value === 'LIGHT' || value === 'DARK' ? value : null;
+}
+
+function readAccountIds(value: unknown): Set<string> | null {
+  if (!Array.isArray(value)) return null;
+  const known = defaultSelectedAccountIds();
+  const ids = new Set(value.filter((id): id is string => typeof id === 'string' && known.has(id)));
+  return ids.size ? ids : null;
+}
+
 function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { themeMode: 'DARK', selectedAccountIds: defaultSelectedAccountIds(), knownAccountIds: defaultSelectedAccountIds(), lastDriveBackupTime: null, lastDriveRestoreTime: null };
     const parsed = JSON.parse(raw);
-    const saved = new Set<string>(parsed.selectedAccountIds ?? []);
-    const savedKnown = new Set<string>(parsed.knownAccountIds ?? []);
+    const saved = readAccountIds(parsed.selectedAccountIds) ?? defaultSelectedAccountIds();
+    const savedKnown = readAccountIds(parsed.knownAccountIds);
     // Use savedKnown as baseline; for backward compat (no knownAccountIds), fall back to saved selections
-    const baselineKnown = savedKnown.size > 0 ? savedKnown : new Set(saved);
+    const baselineKnown = savedKnown ?? saved;
     // Only add accounts that are genuinely new (didn't exist when user last saved settings)
     const allDefaults = defaultSelectedAccountIds();
     const genuinelyNew = new Set([...allDefaults].filter(id => !baselineKnown.has(id)));
     const merged = new Set([...saved, ...genuinelyNew]);
     // Update knownAccountIds to current full set so future merges are correct
     return {
-      themeMode: parsed.themeMode ?? 'DARK',
+      themeMode: readThemeMode(parsed.themeMode) ?? 'DARK',
       selectedAccountIds: merged,
       knownAccountIds: allDefaults,
-      lastDriveBackupTime: parsed.lastDriveBackupTime ?? null,
-      lastDriveRestoreTime: parsed.lastDriveRestoreTime ?? null,
+      lastDriveBackupTime: typeof parsed.lastDriveBackupTime === 'string' ? parsed.lastDriveBackupTime : null,
+      lastDriveRestoreTime: typeof parsed.lastDriveRestoreTime === 'string' ? parsed.lastDriveRestoreTime : null,
     };
   } catch {
     return { themeMode: 'DARK', selectedAccountIds: defaultSelectedAccountIds(), knownAccountIds: defaultSelectedAccountIds(), lastDriveBackupTime: null, lastDriveRestoreTime: null };
@@ -113,6 +124,7 @@ interface AppContextValue {
   customers: CustomerSummary[];
   deletedCustomers: CustomerSummary[];
   dataLoading: boolean;
+  sessionError: string | null;
 
   // Settings
   settings: AppSettings;
@@ -268,6 +280,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [customers, setCustomers] = useState<CustomerSummary[]>([]);
   const [deletedCustomers, setDeletedCustomers] = useState<CustomerSummary[]>([]);
   const [dataLoading, setDataLoading] = useState(true);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [settings, setSettingsState] = useState<AppSettings>(loadSettings);
   const [security, setSecurityState] = useState<AppSecurityState>(loadSecurityState);
   const [hasPasskey, setHasPasskey] = useState(false);
@@ -279,8 +292,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [transferHistory, setTransferHistory] = useState<TransferHistoryEntry[]>([]);
   const [transferHistoryLoading, setTransferHistoryLoading] = useState(false);
 
-  const unsubscribeDataRef = useRef<(() => void)[]>([]);
-  const unsubscribeProfileRef = useRef<(() => void) | null>(null);
+  const sessionGenerationRef = useRef(0);
   const syncResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ── Auth listener ─────────────────────────────────────────────────────────
@@ -298,111 +310,91 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     });
 
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+    let unsubscribeSession = () => {};
+    const unsub = onAuthStateChanged(auth, firebaseUser => {
+      const generation = ++sessionGenerationRef.current;
+      unsubscribeSession();
+      if (syncResetTimerRef.current) clearTimeout(syncResetTimerRef.current);
       setUser(firebaseUser);
+      setAuthLoading(!!firebaseUser);
+      setProfileLoading(!!firebaseUser);
+      setDataLoading(!!firebaseUser);
+      setSessionError(null);
+      setProfile(null);
+      setCards([]);
+      setCustomers([]);
+      setDeletedCustomers([]);
+      setSettlementHistory([]);
+      setSettlementHistoryLoading(false);
+      setTransferHistory([]);
+      setTransferHistoryLoading(false);
+      setBackupStatusMessage('');
+      setBackupInProgress(false);
+      setSyncStatus({ state: 'IDLE', message: '' });
+      setHasPasskey(false);
 
-      if (firebaseUser) {
-        clearSecurityStorageForOtherUser(firebaseUser.uid);
-
-        // ── Start profile listener immediately (no await) ────────────
-        setProfileLoading(true);
-        unsubscribeProfileRef.current?.();
-        unsubscribeProfileRef.current = repo.listenProfile(firebaseUser.uid, (p) => {
-          setProfile(p ? { ...p } : null);
-          setProfileLoading(false);
-        });
-
-        // ── Try cached data first (instant for returning users) ──────
-        repo.getAllDataCached(firebaseUser.uid).then(cached => {
-          setCards(cached.accounts);
-          setCustomers(cached.customers);
-          setDeletedCustomers(cached.deletedCustomers);
-          setDataLoading(false);
-        }).catch(() => {
-          // No cache (first visit) — use getDocs which is faster than onSnapshot
-          // because it's a single request-response, not a streaming connection.
-          return repo.getAllDataOnce(firebaseUser.uid);
-        }).then(onceData => {
-          if (onceData) {
-            setCards(onceData.accounts);
-            setCustomers(onceData.customers);
-            setDeletedCustomers(onceData.deletedCustomers);
-            setDataLoading(false);
-          }
-        }).catch(err => {
-          console.error('Initial data loading failed:', err);
-        });
-
-        // ── Subscribe to live listeners (background sync) ────────────
-        // These replace cached data with server-confirmed data when it arrives.
-        unsubscribeDataRef.current.forEach(u => u());
-        let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-        const unsubs = repo.listenAllData(firebaseUser.uid, (data) => {
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => {
-            setCards(data.accounts);
-            setCustomers(data.customers);
-            setDeletedCustomers(data.deletedCustomers);
-            setDataLoading(false);
-            setSyncStatus({ state: 'SUCCESS', message: 'Synced.' });
-            if (syncResetTimerRef.current) clearTimeout(syncResetTimerRef.current);
-            syncResetTimerRef.current = setTimeout(() => {
-              setSyncStatus({ state: 'IDLE', message: '' });
-            }, 2000);
-          }, 80);
-        });
-        unsubscribeDataRef.current = unsubs;
-
-        // ── Security sync: fire-and-forget (non-blocking) ──────────────
-        repo.loadSecurityFromCloud(firebaseUser.uid)
-          .then(cloudData => {
-            const localData = loadSecurityStorage();
-            if (cloudData && cloudData.passcodeHash) {
-              // Cloud has passcode — sync to local if local is empty or different user
-              if (!localData.passcodeHash || localData.ownerUid !== firebaseUser.uid) {
-                saveSecurityStorage({ ...cloudData, ownerUid: firebaseUser.uid });
-              }
-            } else if (localData.passcodeHash && localData.ownerUid === firebaseUser.uid) {
-              // Local has passcode but cloud doesn't — migrate to cloud
-              return repo.saveSecurityToCloud(firebaseUser.uid, {
-                passcodeHash: localData.passcodeHash,
-                passcodeSalt: localData.passcodeSalt,
-                lockEnabled: localData.lockEnabled,
-                recoveryQuestion: localData.recoveryQuestion,
-                recoveryAnswerHash: localData.recoveryAnswerHash,
-              });
-            }
-          })
-          .catch(e => console.error('Security cloud sync error:', e))
-          .finally(() => {
-            refreshSecurity();
-            setHasPasskey(!!getPasskeyCredentialId(firebaseUser.uid));
-          });
-      } else {
-        // Signed out
-        unsubscribeProfileRef.current?.();
-        unsubscribeDataRef.current.forEach(u => u());
-        unsubscribeDataRef.current = [];
-        setProfile(null);
-        setProfileLoading(false);
-        setCards([]);
-        setCustomers([]);
-        setDeletedCustomers([]);
-        setDataLoading(false);
+      if (!firebaseUser) {
         clearSecurityStorage();
-        setHasPasskey(false);
-        refreshSecurity();
+        setSecurityState(loadSecurityState());
+        return;
       }
+
+      const uid = firebaseUser.uid;
+      const isActive = () => sessionGenerationRef.current === generation && auth.currentUser?.uid === uid;
+      clearSecurityStorageForOtherUser(uid);
+      setSecurityState(loadSecurityState());
+
+      const stopProfile = repo.listenProfile(uid, profile => {
+        if (!isActive()) return;
+        setProfile(profile);
+        setProfileLoading(false);
+      }, () => {
+        if (isActive()) setSessionError('Could not load your profile.');
+      });
+
+      const stopLedger = repo.listenAllData(uid, data => {
+        if (!isActive()) return;
+        setCards(data.accounts);
+        setCustomers(data.customers);
+        setDeletedCustomers(data.deletedCustomers);
+        setDataLoading(false);
+      }, () => {
+        if (isActive()) setSessionError('Could not load your ledger.');
+      });
+      unsubscribeSession = () => {
+        stopProfile();
+        stopLedger.forEach(stop => stop());
+      };
+
+      repo.loadSecurityFromCloud(uid).then(cloudData => {
+        if (!isActive()) return;
+        const localData = loadSecurityStorage();
+        if (cloudData?.passcodeHash && !localData.passcodeHash) {
+          saveSecurityStorage({ ...cloudData, ownerUid: uid });
+        } else if (!cloudData?.passcodeHash && localData.passcodeHash) {
+          const { passcodeHash, passcodeSalt, lockEnabled, recoveryQuestion, recoveryAnswerHash } = localData;
+          void repo.saveSecurityToCloud(uid, {
+            passcodeHash, passcodeSalt, lockEnabled, recoveryQuestion, recoveryAnswerHash,
+          }).catch(() => console.warn('Could not sync app lock settings.'));
+        }
+      }).catch(() => {
+        if (isActive() && !loadSecurityStorage().passcodeHash) {
+          setSessionError('Could not verify your app lock settings.');
+        }
+      }).finally(() => {
+        if (!isActive()) return;
+        setSecurityState(loadSecurityState());
+        setHasPasskey(!!getPasskeyCredentialId(uid));
+        setAuthLoading(false);
+      });
     });
 
-    // Wait for Firebase Auth to fully resolve the initial session (IndexedDB persistence)
-    // before marking auth as loaded. This prevents the landing page flash for returning
-    // signed-in users — they see the spinner until their session is restored.
-    auth.authStateReady().finally(() => {
-      setAuthLoading(false);
-    });
-
-    return () => unsub();
+    return () => {
+      sessionGenerationRef.current++;
+      unsubscribeSession();
+      if (syncResetTimerRef.current) clearTimeout(syncResetTimerRef.current);
+      unsub();
+    };
   }, []);
 
   // ── Settings helpers ──────────────────────────────────────────────────────
@@ -435,16 +427,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setPasscode = useCallback(async (passcode: string, recoveryQuestion: string, recoveryAnswer: string) => {
+    if (!user || !/^\d{6}$/.test(passcode.trim())) return;
+    const generation = sessionGenerationRef.current;
     const salt = generateSalt();
     const hash = await hashPasscode(passcode.trim(), salt);
     const answerHash = await hashRecoveryAnswer(recoveryAnswer, salt);
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid) return;
     const secData = {
       passcodeHash: hash,
       passcodeSalt: salt,
       lockEnabled: true,
       recoveryQuestion: recoveryQuestion.trim(),
       recoveryAnswerHash: answerHash,
-      ownerUid: user?.uid ?? '',
+      ownerUid: user.uid,
       failedAttempts: 0,
       lockoutUntil: 0,
     };
@@ -462,18 +457,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [refreshSecurity, user]);
 
   const updatePasscode = useCallback(async (current: string, newPasscode: string, recoveryQuestion: string, recoveryAnswer: string): Promise<boolean> => {
+    if (!user || !/^\d{6}$/.test(newPasscode.trim()) || isPasscodeLockedOut()) return false;
+    const generation = sessionGenerationRef.current;
     const s = loadSecurityStorage();
     const currentHash = await hashPasscode(current.trim(), s.passcodeSalt);
-    if (currentHash !== s.passcodeHash) return false;
-    const newHash = await hashPasscode(newPasscode.trim(), s.passcodeSalt);
-    const answerHash = await hashRecoveryAnswer(recoveryAnswer, s.passcodeSalt);
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid ||
+        loadSecurityStorage().passcodeHash !== s.passcodeHash) return false;
+    if (currentHash !== s.passcodeHash) {
+      recordPasscodeFailure();
+      return false;
+    }
+    const salt = generateSalt();
+    const newHash = await hashPasscode(newPasscode.trim(), salt);
+    const answerHash = await hashRecoveryAnswer(recoveryAnswer, salt);
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid ||
+        loadSecurityStorage().passcodeHash !== s.passcodeHash) return false;
     const secData = {
       passcodeHash: newHash,
-      passcodeSalt: s.passcodeSalt,
+      passcodeSalt: salt,
       lockEnabled: s.lockEnabled,
       recoveryQuestion: recoveryQuestion.trim(),
       recoveryAnswerHash: answerHash,
-      ownerUid: user?.uid ?? '',
+      ownerUid: user.uid,
       failedAttempts: 0,
       lockoutUntil: 0,
     };
@@ -515,9 +520,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [refreshSecurity, user]);
 
   const verifyPasscode = useCallback(async (passcode: string): Promise<boolean> => {
-    if (isPasscodeLockedOut()) return false;
+    if (!user || isPasscodeLockedOut()) return false;
+    const generation = sessionGenerationRef.current;
     const s = loadSecurityStorage();
     const hash = await hashPasscode(passcode.trim(), s.passcodeSalt);
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid ||
+        loadSecurityStorage().passcodeHash !== s.passcodeHash || isPasscodeLockedOut()) return false;
     const matches = hash === s.passcodeHash;
     if (matches) {
       clearPasscodeFailures();
@@ -526,14 +534,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       recordPasscodeFailure();
     }
     return matches;
-  }, []);
+  }, [user]);
 
   const resetPasscodeWithRecovery = useCallback(async (recoveryAnswer: string, newPasscode: string): Promise<boolean> => {
+    if (!user || !/^\d{6}$/.test(newPasscode.trim()) || isPasscodeLockedOut()) return false;
+    const generation = sessionGenerationRef.current;
     const s = loadSecurityStorage();
     const answerHash = await hashRecoveryAnswer(recoveryAnswer, s.passcodeSalt);
-    if (answerHash !== s.recoveryAnswerHash) return false;
-    const newHash = await hashPasscode(newPasscode.trim(), s.passcodeSalt);
-    saveSecurityStorage({ passcodeHash: newHash, lockEnabled: true, failedAttempts: 0, lockoutUntil: 0 });
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid ||
+        loadSecurityStorage().passcodeHash !== s.passcodeHash || isPasscodeLockedOut()) return false;
+    if (answerHash !== s.recoveryAnswerHash) {
+      recordPasscodeFailure();
+      return false;
+    }
+    const salt = generateSalt();
+    const newHash = await hashPasscode(newPasscode.trim(), salt);
+    const recoveryAnswerHash = await hashRecoveryAnswer(recoveryAnswer, salt);
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid ||
+        loadSecurityStorage().passcodeHash !== s.passcodeHash) return false;
+    saveSecurityStorage({
+      passcodeHash: newHash, passcodeSalt: salt, recoveryAnswerHash,
+      lockEnabled: true, failedAttempts: 0, lockoutUntil: 0,
+    });
     setSecurityState(prev => ({ ...prev, isUnlocked: true }));
     if (user?.uid) {
       const full = loadSecurityStorage();
@@ -563,18 +585,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const registerPasskey = useCallback(async () => {
     if (!user) throw new Error('Must be signed in to register a passkey.');
+    const generation = sessionGenerationRef.current;
     const displayName = profile?.displayName || user.email || user.uid;
     const { credentialId } = await webAuthnRegister(user.uid, displayName);
+    if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid) return;
     savePasskeyStorage(credentialId, user.uid);
     setHasPasskey(true);
   }, [user, profile]);
 
   const authenticateWithPasskey = useCallback(async (): Promise<boolean> => {
     if (!user) return false;
+    const generation = sessionGenerationRef.current;
     const credentialId = getPasskeyCredentialId(user.uid);
     if (!credentialId) return false;
     try {
       const ok = await webAuthnAuthenticate(credentialId);
+      if (generation !== sessionGenerationRef.current || auth.currentUser?.uid !== user.uid ||
+          getPasskeyCredentialId(user.uid) !== credentialId) return false;
       if (ok) setSecurityState(prev => ({ ...prev, isUnlocked: true }));
       return ok;
     } catch {
@@ -653,10 +680,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch (e: unknown) {
       const err = e as { code?: string; message?: string };
       // If popup blocked, fall back to redirect
-      if (err.code === 'auth/popup-blocked' || err.code === 'auth/popup-closed-by-user') {
+      if (err.code === 'auth/popup-blocked') {
         await signInWithRedirect(auth, googleProvider);
-      } else {
-        console.error('Sign-in error:', err.code, err.message);
+      } else if (err.code !== 'auth/popup-closed-by-user') {
         throw e;
       }
     }
@@ -928,29 +954,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const loadSettlementHistory = useCallback(async (transactionId: string) => {
     if (!user) return;
+    const generation = sessionGenerationRef.current;
+    const isActive = () => generation === sessionGenerationRef.current && auth.currentUser?.uid === user.uid;
     setSettlementHistoryLoading(true);
     try {
       const history = await repo.getSettlementHistory(user.uid, transactionId);
-      setSettlementHistory(history);
-    } catch (e) {
-      console.error('Failed to load settlement history:', e);
-      setSettlementHistory([]);
+      if (isActive()) setSettlementHistory(history);
+    } catch {
+      if (isActive()) setSettlementHistory([]);
     } finally {
-      setSettlementHistoryLoading(false);
+      if (isActive()) setSettlementHistoryLoading(false);
     }
   }, [user]);
 
   const loadTransferHistory = useCallback(async (transactionId: string) => {
     if (!user) return;
+    const generation = sessionGenerationRef.current;
+    const isActive = () => generation === sessionGenerationRef.current && auth.currentUser?.uid === user.uid;
     setTransferHistoryLoading(true);
     try {
       const history = await repo.getTransferHistory(user.uid, transactionId);
-      setTransferHistory(history);
-    } catch (e) {
-      console.error('Failed to load transfer history:', e);
-      setTransferHistory([]);
+      if (isActive()) setTransferHistory(history);
+    } catch {
+      if (isActive()) setTransferHistory([]);
     } finally {
-      setTransferHistoryLoading(false);
+      if (isActive()) setTransferHistoryLoading(false);
     }
   }, [user]);
 
@@ -1056,6 +1084,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const exportBackupToFile = useCallback(async () => {
     if (!user) return;
+    const generation = sessionGenerationRef.current;
+    const isActive = () => generation === sessionGenerationRef.current && auth.currentUser?.uid === user.uid;
     setBackupInProgress(true);
     setBackupStatusMessage('Exporting backup...');
     try {
@@ -1066,38 +1096,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           knownAccountIds: Array.from(settings.knownAccountIds),
         },
       });
+      if (!isActive()) return;
       const json = backupToJson(payload);
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       downloadJsonFile(json, `radafiq_backup_${ts}.json`);
       setBackupStatusMessage('Backup exported successfully.');
-    } catch (e: unknown) {
-      setBackupStatusMessage(`Export failed: ${e instanceof Error ? e.message : 'Unknown error'}`);
+    } catch {
+      if (isActive()) setBackupStatusMessage('Export failed. Check your connection and try again.');
     } finally {
-      setBackupInProgress(false);
+      if (isActive()) setBackupInProgress(false);
     }
   }, [user, settings]);
 
   const importBackupFromFile = useCallback(async (file: File) => {
     if (!user) return;
+    const generation = sessionGenerationRef.current;
+    const isActive = () => generation === sessionGenerationRef.current && auth.currentUser?.uid === user.uid;
     setBackupInProgress(true);
     setBackupStatusMessage('Importing backup...');
     try {
       const json = await readJsonFile(file);
       const payload = backupFromJson(json);
+      if (!isActive()) return;
       await repo.restoreBackup(user.uid, payload);
+      if (!isActive()) return;
 
       // BUG-17 fix: merge both settings updates into a single call
       updateSettings(s => {
         const appSettings = payload.settings?.app as Record<string, unknown> | undefined;
-        const restoredIds = appSettings?.selectedAccountIds
-          ? new Set(appSettings.selectedAccountIds as string[])
-          : null;
-        const restoredKnown = appSettings?.knownAccountIds
-          ? new Set(appSettings.knownAccountIds as string[])
-          : null;
+        const restoredIds = readAccountIds(appSettings?.selectedAccountIds);
+        const restoredKnown = readAccountIds(appSettings?.knownAccountIds);
         return {
           ...s,
-          themeMode: (appSettings?.themeMode as 'LIGHT' | 'DARK') ?? s.themeMode,
+          themeMode: readThemeMode(appSettings?.themeMode) ?? s.themeMode,
           selectedAccountIds: restoredIds ?? s.selectedAccountIds,
           knownAccountIds: restoredKnown ?? s.knownAccountIds,
           lastDriveRestoreTime: currentTimestampLabel(),
@@ -1105,48 +1136,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       setBackupStatusMessage('Backup restored successfully.');
     } catch (e: unknown) {
-      setBackupStatusMessage(`Import failed: ${e instanceof Error ? e.message : 'Unknown error'}`);
+      if (isActive()) {
+        setBackupStatusMessage(`Import failed: ${e instanceof Error && !(e instanceof SyntaxError) ? e.message : 'Invalid backup file.'}`);
+      }
     } finally {
-      setBackupInProgress(false);
+      if (isActive()) setBackupInProgress(false);
     }
   }, [user, updateSettings]);
 
   // ── Sync status ───────────────────────────────────────────────────────────
 
-  const triggerSync = useCallback(() => {
-    if (!user) {
-      setSyncStatus({ state: 'ERROR', message: 'Not signed in.' });
-      return;
-    }
-    if (syncStatus.state === 'SYNCING') return;
-
-    setSyncStatus({ state: 'SYNCING', message: 'Refreshing...' });
+  const triggerSync = useCallback(async () => {
+    if (!user || syncStatus.state === 'SYNCING') return;
+    const generation = sessionGenerationRef.current;
+    setSyncStatus({ state: 'SYNCING', message: 'Syncing ledger…' });
     if (syncResetTimerRef.current) clearTimeout(syncResetTimerRef.current);
-
-    // Re-subscribe Firestore listeners to force a fresh pull
-    unsubscribeDataRef.current.forEach(u => u());
-    let firstSnapshot = true;
-    const unsubs = repo.listenAllData(user.uid, (data) => {
-      setCards(data.accounts);
-      setCustomers(data.customers);
-      setDeletedCustomers(data.deletedCustomers);
-      if (firstSnapshot) {
-        firstSnapshot = false;
-        setSyncStatus({ state: 'SUCCESS', message: 'Data refreshed.' });
-        syncResetTimerRef.current = setTimeout(() => {
-          setSyncStatus({ state: 'IDLE', message: '' });
-        }, 4000);
-      }
-    });
-    unsubscribeDataRef.current = unsubs;
-  }, [user, syncStatus.state]);
-
-  // BUG-12 fix: cleanup timer on unmount
-  useEffect(() => {
-    return () => {
-      if (syncResetTimerRef.current) clearTimeout(syncResetTimerRef.current);
+    const finish = (status: typeof syncStatus) => {
+      if (sessionGenerationRef.current !== generation || auth.currentUser?.uid !== user.uid) return;
+      setSyncStatus(status);
+      syncResetTimerRef.current = setTimeout(() => setSyncStatus({ state: 'IDLE', message: '' }), 4000);
     };
-  }, []);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        repo.syncLedger(user.uid),
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('Ledger sync timed out.')), 12_000);
+        }),
+      ]);
+      finish({ state: 'SUCCESS', message: 'Ledger is up to date.' });
+    } catch {
+      finish({ state: 'ERROR', message: 'Could not sync the ledger. Check your connection and try again.' });
+    } finally {
+      clearTimeout(deadline);
+    }
+  }, [user, syncStatus.state]);
 
   // ── Context value ─────────────────────────────────────────────────────────
 
@@ -1162,6 +1186,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     customers,
     deletedCustomers,
     dataLoading,
+    sessionError,
     settings,
     setThemeMode,
     setAccountSelected,

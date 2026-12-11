@@ -1,4 +1,4 @@
-import React, { useEffect, lazy, Suspense } from 'react';
+import React, { useEffect, useLayoutEffect, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AppProvider, useApp } from './context/AppContext';
@@ -62,12 +62,26 @@ function AnimatedPage({ children }: { children: React.ReactNode }) {
 
 function AppRoutes() {
   const location = useLocation();
-  const { user, authLoading, profile, profileLoading, security, settings, dataLoading } = useApp();
+  const { user, authLoading, profile, profileLoading, security, settings, dataLoading, sessionError, signOut } = useApp();
 
   // Apply theme
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.themeMode === 'DARK' ? 'dark' : 'light');
   }, [settings.themeMode]);
+
+  if (sessionError) {
+    return (
+      <main className="radafiq-bg" style={{ minHeight: '100dvh', display: 'grid', placeItems: 'center', padding: '1rem' }}>
+        <div className="flow-card">
+          <p role="alert">{sessionError}</p>
+          <div className="two-col" style={{ marginTop: '1rem' }}>
+            <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>Retry</button>
+            <button type="button" className="btn btn-outline" onClick={() => void signOut()}>Sign out</button>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   if (authLoading || profileLoading) {
     return <AnimatedSplashScreen message="Loading your finances..." />;

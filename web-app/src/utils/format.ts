@@ -21,7 +21,10 @@ export function formatDate(dateStr: string): string {
 }
 
 export function todayString(): string {
-  return new Date().toISOString().split('T')[0];
+  const date = new Date();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
 }
 
 export function getInitials(name: string): string {

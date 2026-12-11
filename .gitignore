@@ -16,7 +16,6 @@ local.properties
 
 # Firebase config files (contain API keys)
 app/google-services.json
-web-app/src/firebase.ts
 web-app/.env
 web-app/.env.local
 
