@@ -78,6 +78,7 @@ import com.radafiq.ui.CustomerDetailScreen
 import com.radafiq.ui.CustomerSavingsScreen
 import com.radafiq.ui.RadafiqBackground
 import com.radafiq.ui.RadafiqTheme
+import com.radafiq.ui.applyRadafiqAppearance
 import com.radafiq.ui.DashboardScreen
 import com.radafiq.ui.ProfileSetupScreen
 import com.radafiq.ui.SecuritySetupScreen
@@ -109,6 +110,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private var externalDocumentFlowInProgress = false
+    private val settingsRepository by lazy { AppSettingsRepository(applicationContext) }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -121,6 +123,7 @@ class MainActivity : FragmentActivity() {
             setRecentsScreenshotEnabled(false)
         }
         enableEdgeToEdge()
+        window.applyRadafiqAppearance(settingsRepository.settings.value.themeMode)
 
         setContent {
             AppRoot()
@@ -129,7 +132,6 @@ class MainActivity : FragmentActivity() {
 
     @Composable
     private fun AppRoot() {
-        val settingsRepository = remember { AppSettingsRepository(applicationContext) }
         val securityRepository = remember { AppSecurityRepository(applicationContext) }
         val profileRepository = remember { UserProfileRepository() }
         val fileBackupRepository = remember { FileBackupRepository(applicationContext) }

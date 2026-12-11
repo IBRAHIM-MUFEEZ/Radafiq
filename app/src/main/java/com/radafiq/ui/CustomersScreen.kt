@@ -1,5 +1,6 @@
 package com.radafiq.ui
 
+import android.graphics.Typeface
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.SegmentedButton
@@ -99,9 +100,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -110,6 +116,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.radafiq.data.backup.StatementGenerator
+import com.radafiq.data.backup.StatementStyle
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.AccountOption
 import com.radafiq.data.models.CustomerSettlementEntry
@@ -124,6 +132,7 @@ import com.radafiq.viewmodel.MainViewModel
 import com.radafiq.viewmodel.TransferEvent
 import com.radafiq.viewmodel.groupKey
 import java.time.LocalDate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -5044,6 +5053,35 @@ private class AmountExpressionParser(
     }
 }
 @Composable
+internal fun currentStatementStyle(): StatementStyle {
+    val colors = MaterialTheme.colorScheme
+    val typography = MaterialTheme.typography
+    val resolver = LocalFontFamilyResolver.current
+    fun resolveTypeface(textStyle: TextStyle): Typeface = resolver.resolve(
+        fontFamily = textStyle.fontFamily,
+        fontWeight = textStyle.fontWeight ?: FontWeight.Normal,
+        fontStyle = textStyle.fontStyle ?: FontStyle.Normal,
+        fontSynthesis = textStyle.fontSynthesis ?: FontSynthesis.All
+    ).value as Typeface
+
+    return StatementStyle(
+        background = colors.background.toArgb(),
+        surface = colors.surface.toArgb(),
+        raisedSurface = colors.surfaceContainer.toArgb(),
+        text = colors.onSurface.toArgb(),
+        mutedText = colors.onSurfaceVariant.toArgb(),
+        outline = colors.outlineVariant.toArgb(),
+        primary = colors.primary.toArgb(),
+        secondary = colors.secondary.toArgb(),
+        warning = colors.tertiary.toArgb(),
+        error = colors.error.toArgb(),
+        body = resolveTypeface(typography.bodyMedium),
+        emphasis = resolveTypeface(typography.titleMedium),
+        headline = resolveTypeface(typography.headlineSmall)
+    )
+}
+
+@Composable
 private fun ShareStatementDialog(
     customer: CustomerSummary,
     onDismiss: () -> Unit
@@ -5061,10 +5099,7 @@ private fun ShareStatementDialog(
     val userName = profileState.profile?.displayName?.takeIf { it.isNotBlank() }
         ?: profileState.profile?.email?.takeIf { it.isNotBlank() }
         ?: "Radafiq User"
-    // Capture current theme so the PDF matches what the user sees
-    val isDarkTheme = androidx.compose.ui.platform.LocalConfiguration.current.let {
-        (it.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
-    }
+    val statementStyle = currentStatementStyle()
 
     // Start observing profile as soon as dialog opens
     LaunchedEffect(Unit) {
@@ -5074,15 +5109,21 @@ private fun ShareStatementDialog(
     LaunchedEffect(isGenerating) {
         if (isGenerating) {
             try {
-                val generator = com.radafiq.data.backup.StatementGenerator(context)
+                val generator = StatementGenerator(context, statementStyle)
                 // Load settlement history
-                val history = try {
-                    val repo = com.radafiq.data.repository.FirebaseRepository()
-                    val txnPairs = customer.transactions.map { it.id to it.name }
-                    repo.getAllSettlementHistory(txnPairs)
-                } catch (_: Exception) { emptyList() }
+                val history = if (includeSettlementHistory) {
+                    try {
+                        val repo = com.radafiq.data.repository.FirebaseRepository()
+                        val txnPairs = customer.transactions.map { it.id to it.name }
+                        repo.getAllSettlementHistory(txnPairs)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                } else emptyList()
                 val statementUri = generator.generateStatement(
-                    customer, userName, isDarkTheme,
+                    customer, userName,
                     includeSettled = includeSettled,
                     includeEmiDetails = includeEmiDetails,
                     includeSettlementHistory = includeSettlementHistory,
@@ -5106,6 +5147,8 @@ private fun ShareStatementDialog(
                 )
                 isGenerating = false
                 onDismiss()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 isGenerating = false
                 errorMessage = "Failed to generate statement: ${e.localizedMessage ?: "Unknown error"}"

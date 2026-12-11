@@ -4,6 +4,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.ui.text.font.FontFamily
 import android.app.Activity
+import android.graphics.drawable.ColorDrawable
+import android.view.Window
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -235,6 +237,21 @@ private val RadafiqShapes = Shapes(
     extraLarge = RoundedCornerShape(26.dp)
 )
 
+private fun radafiqColors(themeMode: AppThemeMode) =
+    if (themeMode == AppThemeMode.DARK) RadafiqDarkColors else RadafiqLightColors
+
+internal fun Window.applyRadafiqAppearance(themeMode: AppThemeMode) {
+    // Android composites the window background behind the content during scroll capture.
+    val background = radafiqColors(themeMode).background.toArgb()
+    if ((decorView.background as? ColorDrawable)?.color != background) {
+        setBackgroundDrawable(ColorDrawable(background))
+    }
+    val controller = WindowCompat.getInsetsController(this, decorView)
+    val useDarkIcons = themeMode == AppThemeMode.LIGHT
+    controller.isAppearanceLightStatusBars = useDarkIcons
+    controller.isAppearanceLightNavigationBars = useDarkIcons
+}
+
 @Composable
 fun RadafiqTheme(
     themeMode: AppThemeMode = AppThemeMode.DARK,
@@ -246,18 +263,13 @@ fun RadafiqTheme(
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !useDarkTheme
-            controller.isAppearanceLightNavigationBars = !useDarkTheme
-
-            val windowBg = (if (useDarkTheme) DarkBg else LightBg).toArgb()
-            window.decorView.setBackgroundColor(windowBg)
+            window.applyRadafiqAppearance(themeMode)
         }
     }
 
     CompositionLocalProvider(LocalRadafiqDarkTheme provides useDarkTheme) {
         MaterialTheme(
-            colorScheme = if (useDarkTheme) RadafiqDarkColors else RadafiqLightColors,
+            colorScheme = radafiqColors(themeMode),
             typography = RadafiqTypography,
             shapes = RadafiqShapes,
             content = content
