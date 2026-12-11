@@ -5,6 +5,12 @@ data class BackupRecord(
     val fields: Map<String, Any?>
 )
 
+data class BackupTransactionHistory(
+    val transactionId: String,
+    val settlements: List<BackupRecord> = emptyList(),
+    val transfers: List<BackupRecord> = emptyList()
+)
+
 data class FirestoreBackupPayload(
     val version: Int = 1,
     val exportedAt: String,
@@ -14,5 +20,6 @@ data class FirestoreBackupPayload(
     val accounts: List<BackupRecord> = emptyList(),
     val transactions: List<BackupRecord> = emptyList(),
     val payments: List<BackupRecord> = emptyList(),
-    val savings: List<BackupRecord> = emptyList()
+    val savings: List<BackupRecord> = emptyList(),
+    val transactionHistory: List<BackupTransactionHistory> = emptyList()
 )

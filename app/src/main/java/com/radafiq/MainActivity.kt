@@ -88,6 +88,8 @@ import com.radafiq.data.ConnectivityMonitor
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.Source
+import com.radafiq.reminders.DueReminderScheduler
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import java.time.LocalDateTime
@@ -115,8 +117,10 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        }
         enableEdgeToEdge()
-        requestNotificationPermissionIfNeeded()
 
         setContent {
             AppRoot()
@@ -149,6 +153,18 @@ class MainActivity : FragmentActivity() {
         val securityState by securityRepository.state.collectAsState()
         val profileState by profileRepository.state.collectAsState()
         val cards by mainViewModel.cards.collectAsState()
+        val reminderScheduler = remember { DueReminderScheduler(applicationContext) }
+        var reminderPermissionRequested by rememberSaveable { mutableStateOf(false) }
+        val reminderOwner = FirebaseAuth.getInstance().currentUser?.uid
+        val dueReminders = cards.filter { it.remindersEnabled && it.dueDate.isNotBlank() }
+        LaunchedEffect(reminderOwner, dueReminders) {
+            if (reminderOwner == null || dueReminders.isEmpty()) return@LaunchedEffect
+            if (!reminderPermissionRequested) {
+                reminderPermissionRequested = true
+                requestNotificationPermissionIfNeeded()
+            }
+            dueReminders.forEach { reminderScheduler.schedule(reminderOwner, it.id, it.dueDate) }
+        }
 
         // Connectivity monitor for offline banner
         val connectivityMonitor = remember { ConnectivityMonitor(applicationContext) }
@@ -183,63 +199,56 @@ class MainActivity : FragmentActivity() {
         val driveOperationInProgress = driveWorkInProgress || pendingDriveAction != null
         val driveBackupRepository = remember { DriveBackupRepository() }
 
-        // Google Sign-In for profile setup
         var profileGoogleSignInInProgress by remember { mutableStateOf(false) }
-        var pendingProfileCallback by remember { mutableStateOf<((String, String, String, String) -> Unit)?>(null) }
-        // Shows a "Restoring from Drive..." overlay after sign-in
-        var loginRestoreInProgress by remember { mutableStateOf(false) }
-        // Error message shown on the profile setup screen (e.g. sign-in failed)
-        var profileSignInErrorMessage by remember { mutableStateOf("") }
-        suspend fun signInWithGoogle(onSuccess: suspend (CredentialManagerHelper.SignInResult) -> Unit) {
+        var profileSaveInProgress by remember { mutableStateOf(false) }
+        var profileStatusError by rememberSaveable { mutableStateOf("") }
+
+        suspend fun signInWithGoogle() {
+            if (profileGoogleSignInInProgress || profileSaveInProgress) return
             profileGoogleSignInInProgress = true
-            profileSignInErrorMessage = ""
-            val result = CredentialManagerHelper.signIn(activityContext)
-            result.onSuccess { signInResult ->
-                val email = signInResult.email
-                if (email.isBlank()) {
-                    android.util.Log.w("MainActivity", "Credential Manager returned blank email")
-                    profileGoogleSignInInProgress = false
-                    profileSignInErrorMessage = "Sign-in returned no email address. Please try again."
-                    return@onSuccess
+            profileStatusError = ""
+            try {
+                val signInResult = CredentialManagerHelper.signIn(activityContext).getOrThrow()
+                val uid = checkNotNull(signInResult.firebaseUid?.takeIf { it.isNotBlank() }) {
+                    "Google sign-in could not connect to Firebase."
                 }
-                profileSignInErrorMessage = ""
-                loginRestoreInProgress = true
-                profileGoogleSignInInProgress = false
-
-                val firebaseUid = signInResult.firebaseUid
-                if (!firebaseUid.isNullOrBlank()) {
-                    LocalIdentityRepository.setIdentityFromFirebaseUid(firebaseUid, applicationContext)
-                } else {
-                    profileSignInErrorMessage =
-                        "Google sign-in could not connect to Firebase. Please install a build signed with a registered SHA-1 certificate."
-                    pendingProfileCallback = null
-                    loginRestoreInProgress = false
-                    return@onSuccess
-                }
-
+                LocalIdentityRepository.setIdentityFromFirebaseUid(uid, applicationContext)
                 settingsRepository.reloadForCurrentUser()
                 mainViewModel.reinitialize()
                 profileRepository.observeCurrentUserProfile()
-
-                try {
-                    onSuccess(signInResult)
-                } finally {
-                    loginRestoreInProgress = false
-                }
-            }.onFailure { e ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: androidx.credentials.exceptions.GetCredentialCancellationException) {
+                // The account picker was dismissed.
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "Google sign-in failed", e)
+                profileStatusError = e.localizedMessage ?: "Google sign-in failed. Try again."
+            } finally {
                 profileGoogleSignInInProgress = false
-                loginRestoreInProgress = false
-                pendingProfileCallback = null
-                val message = e.localizedMessage.orEmpty()
-                profileSignInErrorMessage = when {
-                    message.contains("CANCELLED", ignoreCase = true) ||
-                    message.contains("CANCELED", ignoreCase = true) -> ""
-                    message.contains("INTERRUPTED", ignoreCase = true) -> ""
-                    message.contains("NETWORK", ignoreCase = true) ||
-                    message.contains("TIMEOUT", ignoreCase = true) ||
-                    message.contains("TIME_OUT", ignoreCase = true) ->
-                        "Network error. Check your internet connection and try again."
-                    else -> "Sign-in failed: ${message.ifBlank { "unknown error" }}"
+            }
+        }
+
+        fun saveProfile(
+            displayName: String,
+            businessName: String,
+            email: String,
+            photoUrl: String,
+            onSaved: () -> Unit = {}
+        ) {
+            if (profileSaveInProgress || profileGoogleSignInInProgress) return
+            profileSaveInProgress = true
+            profileStatusError = ""
+            coroutineScope.launch {
+                try {
+                    profileRepository.saveProfile(displayName, businessName, email, photoUrl)
+                    onSaved()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("MainActivity", "Profile save failed", e)
+                    profileStatusError = "Could not save your profile. Check your connection and try again."
+                } finally {
+                    profileSaveInProgress = false
                 }
             }
         }
@@ -260,21 +269,17 @@ class MainActivity : FragmentActivity() {
             return "radafiq_backup_$timestamp.json"
         }
 
-        suspend fun restoreBackupJson(
-            backupJson: String,
-            keepUnlocked: Boolean
-        ) {
+        suspend fun restoreBackupJson(backupJson: String) {
+            val userId = LocalIdentityRepository.userId()
             val payload = withContext(Dispatchers.IO) { BackupJsonSerializer.fromJson(backupJson) }
-            val profileMap = payload.profile.filterValues { it != null }.mapValues { it.value as Any }
-            // Use suspend restoreBackup so all Firestore writes complete before returning
+            check(LocalIdentityRepository.userId() == userId) { "The signed-in account changed." }
             mainViewModel.restoreBackup(payload)
-            profileRepository.restoreProfileMapAsync(profileMap)
+            check(LocalIdentityRepository.userId() == userId) { "The signed-in account changed." }
             settingsRepository.restoreSettings(extractNestedMap(payload.settings["app"]))
-            securityRepository.restoreSettings(extractNestedMap(payload.settings["security"]))
-            if (keepUnlocked) securityRepository.unlock()
         }
 
         fun exportBackupToFile(uri: Uri) {
+            val userId = FirebaseAuth.getInstance().currentUser?.uid ?: return
             coroutineScope.launch {
                 backupOperationInProgress = true
                 backupStatusMessage = "Exporting backup..."
@@ -282,13 +287,16 @@ class MainActivity : FragmentActivity() {
                     backupStatusMessage = runCatching {
                         withContext(Dispatchers.IO) {
                             val backupPayload = mainViewModel.exportBackup(
-                                profile = profileRepository.exportProfileMap(),
+                                profile = profileRepository.exportProfileMap(Source.SERVER),
                                 settings = mapOf(
                                     "app" to settingsRepository.exportSettings(),
                                     "security" to securityRepository.exportSettings()
                                 )
                             )
                             val backupJson = BackupJsonSerializer.toJson(backupPayload)
+                            check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                                "The signed-in account changed."
+                            }
                             fileBackupRepository.writeBackup(uri, backupJson).getOrThrow()
                         }
                         "Backup exported to file."
@@ -302,17 +310,17 @@ class MainActivity : FragmentActivity() {
         }
 
         fun importBackupFromFile(uri: Uri) {
+            val userId = FirebaseAuth.getInstance().currentUser?.uid ?: return
             coroutineScope.launch {
-                val keepUnlocked = securityState.isUnlocked
                 backupOperationInProgress = true
                 backupStatusMessage = "Importing backup..."
                 try {
                     backupStatusMessage = runCatching {
                         val backupJson = fileBackupRepository.readBackup(uri).getOrThrow()
-                        restoreBackupJson(
-                            backupJson = backupJson,
-                            keepUnlocked = keepUnlocked
-                        )
+                        check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                            "The signed-in account changed."
+                        }
+                        restoreBackupJson(backupJson)
                         "Backup restored from file."
                     }.getOrElse { throwable ->
                         "Backup import failed: ${throwable.localizedMessage ?: "unknown error"}"
@@ -336,11 +344,12 @@ class MainActivity : FragmentActivity() {
                         withTimeout(60_000L) {
                             withContext(Dispatchers.IO) {
                                 val payload = mainViewModel.exportBackup(
-                                    profile = profileRepository.exportProfileMap(),
+                                    profile = profileRepository.exportProfileMap(Source.SERVER),
                                     settings = mapOf(
                                         "app" to settingsRepository.exportSettings(),
                                         "security" to securityRepository.exportSettings()
-                                    )
+                                    ),
+                                    source = Source.SERVER
                                 )
                                 check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
                                     "The signed-in account changed."
@@ -362,8 +371,7 @@ class MainActivity : FragmentActivity() {
                         }
                         driveStatusMessage = "Applying restored data…"
                         mainViewModel.updateDriveOperationMessage(driveStatusMessage)
-                        mainViewModel.suppressNextBackups(3)
-                        restoreBackupJson(json, securityRepository.state.value.isUnlocked)
+                        restoreBackupJson(json)
                         mainViewModel.recordDriveRestoreCompleted()
                         driveStatusMessage = "Backup restored from Google Drive."
                     }
@@ -452,35 +460,6 @@ class MainActivity : FragmentActivity() {
             }
         }
 
-        suspend fun restorePreviouslyAuthorizedDriveBackup(accountEmail: String) {
-            try {
-                mainViewModel.withDriveOperation("Checking Google Drive backup…") {
-                    withTimeout(60_000L) {
-                        val token = CredentialManagerHelper.fetchDriveToken(applicationContext, accountEmail)
-                            ?: return@withTimeout
-                        val json = withContext(Dispatchers.IO) {
-                            driveBackupRepository.downloadLatestBackup(token).getOrThrow()
-                        }
-                        mainViewModel.restoreFromJson(
-                            json = json,
-                            profileRepo = profileRepository,
-                            settingsRepo = settingsRepository,
-                            securityRepo = securityRepository
-                        )
-                    }
-                }
-            } catch (_: TimeoutCancellationException) {
-                profileSignInErrorMessage = "Signed in. Drive restore timed out and can be retried in Settings."
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val message = e.localizedMessage.orEmpty()
-                if (!message.contains("No Google Drive backup", ignoreCase = true)) {
-                    profileSignInErrorMessage = "Signed in. Drive restore failed and can be retried in Settings."
-                }
-            }
-        }
-
         val exportBackupLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.CreateDocument("application/json")
         ) { uri ->
@@ -554,9 +533,18 @@ class MainActivity : FragmentActivity() {
         }
 
         val profile = profileState.profile
+        val googleUser = FirebaseAuth.getInstance().currentUser
+            ?.takeIf { user -> user.providerData.any { it.providerId == "google.com" } }
+        val editableProfile = profile?.let { current ->
+            if (current.isProfileComplete || googleUser?.uid != current.uid) current
+            else current.copy(
+                displayName = current.displayName.ifBlank { googleUser.displayName.orEmpty() },
+                email = current.email.ifBlank { googleUser.email.orEmpty() },
+                photoUrl = current.photoUrl.ifBlank { googleUser.photoUrl?.toString().orEmpty() }
+            )
+        }
         val needsProfileSetup = profileState.isLoading.not() && profile?.isProfileComplete != true
         val needsSecuritySetup = profileState.isLoading.not() &&
-            !loginRestoreInProgress &&
             profile?.isProfileComplete == true &&
             !securityState.hasPasscode
         val requiresUnlock = profileState.isLoading.not() &&
@@ -566,6 +554,9 @@ class MainActivity : FragmentActivity() {
 
         // Snackbar state for showing transient messages
         val snackbarHostState = remember { SnackbarHostState() }
+        LaunchedEffect(mainViewModel) {
+            mainViewModel.ledgerErrors.collect { snackbarHostState.showSnackbar(it) }
+        }
 
         // Function to show snackbar messages
         val showSnackbar = { message: String ->
@@ -702,35 +693,16 @@ class MainActivity : FragmentActivity() {
 
                 "profileSetup" -> {
                     ProfileSetupScreen(
-                        profile = profile,
+                        profile = editableProfile,
                         onSave = { displayName, businessName, email, photoUrl ->
-                            coroutineScope.launch {
-                                try {
-                                    profileRepository.saveProfile(displayName, businessName, email, photoUrl)
-                                } catch (e: Exception) {
-                                    android.util.Log.e("SignIn", "Profile save failed", e)
-                                }
-                            }
+                            saveProfile(displayName, businessName, email, photoUrl)
                         },
-                            onSignInWithGoogle = {
-                            coroutineScope.launch {
-                                pendingProfileCallback = { name, _, email, photo ->
-                                    coroutineScope.launch {
-                                        try {
-                                            profileRepository.saveProfile(name, profile?.businessName.orEmpty(), email, photo)
-                                        } catch (e: Exception) {
-                                            android.util.Log.e("SignIn", "Profile save after sign-in failed", e)
-                                        }
-                                    }
-                                }
-                                signInWithGoogle { signInResult ->
-                                    restorePreviouslyAuthorizedDriveBackup(signInResult.email)
-                                }
-                            }
-                        },
-                        googleSignInInProgress = profileGoogleSignInInProgress || loginRestoreInProgress,
-                        loginRestoreInProgress = loginRestoreInProgress,
-                        signInErrorMessage = profileSignInErrorMessage
+                        onSignInWithGoogle = { coroutineScope.launch { signInWithGoogle() } },
+                        googleAccountEmail = googleUser?.email,
+                        canSaveProfile = FirebaseAuth.getInstance().currentUser != null,
+                        googleSignInInProgress = profileGoogleSignInInProgress,
+                        statusErrorMessage = profileStatusError,
+                        profileSaveInProgress = profileSaveInProgress
                     )
                 }
 
@@ -880,6 +852,7 @@ class MainActivity : FragmentActivity() {
                                 driveBackupStatusMessage = driveStatusMessage,
                                 onLogout = {
                                     coroutineScope.launch {
+                                        FirebaseAuth.getInstance().currentUser?.uid?.let(reminderScheduler::cancelForUser)
                                         profileRepository.signOut()
                                         CredentialManagerHelper.signOut()
                                         LocalIdentityRepository.resetIdentity(applicationContext)
@@ -988,36 +961,18 @@ class MainActivity : FragmentActivity() {
                             popExitTransition = { fadeOut(tween(200)) }
                         ) {
                             ProfileSetupScreen(
-                                profile = profile,
+                                profile = editableProfile,
                                 onSave = { displayName, businessName, email, photoUrl ->
-                                    coroutineScope.launch {
-                                        try {
-                                            profileRepository.saveProfile(displayName, businessName, email, photoUrl)
-                                        } catch (e: Exception) {
-                                            android.util.Log.e("SignIn", "Profile save from profile screen failed", e)
-                                        }
+                                    saveProfile(displayName, businessName, email, photoUrl) {
                                         navController.popBackStack()
                                     }
                                 },
-                                onSignInWithGoogle = {
-                                    coroutineScope.launch {
-                                        pendingProfileCallback = { name, _, email, photo ->
-                                            coroutineScope.launch {
-                                                try {
-                                                    profileRepository.saveProfile(name, profile?.businessName.orEmpty(), email, photo)
-                                                } catch (e: Exception) {
-                                                    android.util.Log.e("SignIn", "Profile save after sign-in failed", e)
-                                                }
-                                            }
-                                        }
-                                        signInWithGoogle { signInResult ->
-                                            restorePreviouslyAuthorizedDriveBackup(signInResult.email)
-                                        }
-                                    }
-                                },
-                                googleSignInInProgress = profileGoogleSignInInProgress || loginRestoreInProgress,
-                                loginRestoreInProgress = loginRestoreInProgress,
-                                signInErrorMessage = profileSignInErrorMessage
+                                onSignInWithGoogle = { coroutineScope.launch { signInWithGoogle() } },
+                                googleAccountEmail = googleUser?.email,
+                                canSaveProfile = FirebaseAuth.getInstance().currentUser != null,
+                                googleSignInInProgress = profileGoogleSignInInProgress,
+                                statusErrorMessage = profileStatusError,
+                                profileSaveInProgress = profileSaveInProgress
                             )
                         }
 
@@ -1120,6 +1075,7 @@ class MainActivity : FragmentActivity() {
                                 driveBackupStatusMessage = driveStatusMessage,
                                 onLogout = {
                                     coroutineScope.launch {
+                                        FirebaseAuth.getInstance().currentUser?.uid?.let(reminderScheduler::cancelForUser)
                                         profileRepository.signOut()
                                         CredentialManagerHelper.signOut()
                                         LocalIdentityRepository.resetIdentity(applicationContext)

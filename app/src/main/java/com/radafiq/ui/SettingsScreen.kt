@@ -1,13 +1,7 @@
 package com.radafiq.ui
 
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.outlined.Fingerprint
-import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,9 +22,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Password
 import androidx.compose.material.icons.outlined.Upload
@@ -43,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -53,9 +51,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.radafiq.data.profile.UserProfile
@@ -119,14 +120,7 @@ fun SettingsContent(
                             else "Set a passcode to turn on app lock.",
                         checked = securityState.lockEnabled,
                         enabled = securityState.hasPasscode && !busy,
-                        onCheckedChange = { enabled ->
-                            confirmation.request(
-                                if (enabled) "Turn on app lock?" else "Turn off app lock?",
-                                if (enabled) "Radafiq will require an unlock after time away from the app."
-                                else "Radafiq will stop locking automatically after time away.",
-                                if (enabled) "Turn on" else "Turn off"
-                            ) { onLockEnabledChanged(enabled) }
-                        }
+                        onCheckedChange = onLockEnabledChanged
                     )
                     SettingsDivider()
                     SecurityToggleRow(
@@ -135,14 +129,7 @@ fun SettingsContent(
                         subtitle = "Changing this setting requires biometric verification.",
                         checked = securityState.biometricEnabled,
                         enabled = securityState.hasPasscode && !busy,
-                        onCheckedChange = { enabled ->
-                            confirmation.request(
-                                if (enabled) "Turn on biometric unlock?" else "Turn off biometric unlock?",
-                                if (enabled) "An enrolled biometric will become an option for unlocking Radafiq."
-                                else "You will use your Radafiq passcode to unlock the app.",
-                                "Verify biometrics"
-                            ) { onBiometricEnabledChanged(enabled) }
-                        }
+                        onCheckedChange = onBiometricEnabledChanged
                     )
                     SettingsDivider()
                     SettingsAction(
@@ -167,13 +154,7 @@ fun SettingsContent(
                             ?: "Save a copy of your ledger to your Google account.",
                         icon = Icons.Outlined.CloudUpload,
                         enabled = !busy,
-                        onClick = {
-                            confirmation.request(
-                                "Back up to Google Drive?",
-                                "This uploads your profile, settings, and ledger and updates your existing Drive backup.",
-                                "Back up"
-                            ) { onDriveBackup() }
-                        }
+                        onClick = onDriveBackup
                     )
                     SettingsDivider()
                     SettingsAction(
@@ -201,13 +182,7 @@ fun SettingsContent(
                         subtitle = "Save your profile, settings, and ledger as JSON.",
                         icon = Icons.Outlined.Download,
                         enabled = !busy,
-                        onClick = {
-                            confirmation.request(
-                                "Export backup file?",
-                                "The exported JSON contains your profile, settings, and ledger data.",
-                                "Choose location"
-                            ) { onBackupToDrive() }
-                        }
+                        onClick = onBackupToDrive
                     )
                     SettingsDivider()
                     SettingsAction(
@@ -222,27 +197,12 @@ fun SettingsContent(
 
             item {
                 SettingsSection("Appearance") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp).selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        AppThemeMode.entries.forEach { mode ->
-                            ThemeChoice(
-                                mode = mode,
-                                selected = settingsState.themeMode == mode,
-                                onClick = {
-                                    if (mode != settingsState.themeMode) {
-                                        confirmation.request(
-                                            "Switch to ${mode.label.lowercase()} theme?",
-                                            "This changes the appearance of Radafiq on this device.",
-                                            "Switch theme"
-                                        ) { onThemeModeSelected(mode) }
-                                    }
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
+                    ThemeToggle(
+                        dark = settingsState.themeMode == AppThemeMode.DARK,
+                        onCheckedChange = { dark ->
+                            onThemeModeSelected(if (dark) AppThemeMode.DARK else AppThemeMode.LIGHT)
                         }
-                    }
+                    )
                 }
             }
 
@@ -252,13 +212,7 @@ fun SettingsContent(
                         title = "Lock app",
                         icon = Icons.Outlined.Lock,
                         enabled = securityState.hasPasscode && !busy,
-                        onClick = {
-                            confirmation.request(
-                                "Lock Radafiq?",
-                                "You will need to unlock the app to continue.",
-                                "Lock app"
-                            ) { onLock() }
-                        }
+                        onClick = onLock
                     )
                     SettingsDivider()
                     SettingsAction(
@@ -266,13 +220,7 @@ fun SettingsContent(
                         icon = Icons.AutoMirrored.Filled.Logout,
                         enabled = !busy,
                         color = MaterialTheme.colorScheme.error,
-                        onClick = {
-                            confirmation.request(
-                                "Sign out of Radafiq?",
-                                "You will leave the current account and return to profile setup.",
-                                "Sign out"
-                            ) { onLogout() }
-                        }
+                        onClick = onLogout
                     )
                 }
             }
@@ -283,6 +231,7 @@ fun SettingsContent(
 @Composable
 private fun SettingsProfile(profile: UserProfile?, enabled: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val foreground = if (LocalRadafiqDarkTheme.current) Color.White else Color.Black
     val name = profile?.displayName.orEmpty().trim()
     val detail = profile?.businessName.orEmpty().ifBlank { profile?.email.orEmpty() }
     val photo = profile?.photoUrl.orEmpty()
@@ -293,8 +242,9 @@ private fun SettingsProfile(profile: UserProfile?, enabled: Boolean, onClick: ()
         enabled = enabled,
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
-        color = colors.primary,
-        contentColor = colors.onPrimary
+        color = colors.background,
+        contentColor = foreground,
+        border = BorderStroke(1.dp, colors.outlineVariant)
     ) {
         Row(
             modifier = Modifier.padding(18.dp),
@@ -303,7 +253,7 @@ private fun SettingsProfile(profile: UserProfile?, enabled: Boolean, onClick: ()
         ) {
             Box(
                 modifier = Modifier.size(52.dp).background(
-                    colors.onPrimary.copy(alpha = 0.16f), MaterialTheme.shapes.medium
+                    foreground.copy(alpha = 0.16f), MaterialTheme.shapes.medium
                 ),
                 contentAlignment = Alignment.Center
             ) {
@@ -324,7 +274,7 @@ private fun SettingsProfile(profile: UserProfile?, enabled: Boolean, onClick: ()
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(name.ifBlank { "Profile" }, style = MaterialTheme.typography.headlineSmall)
                 if (detail.isNotBlank()) {
-                    Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onPrimary.copy(alpha = 0.8f))
+                    Text(detail, style = MaterialTheme.typography.bodySmall)
                 }
                 Text("Edit profile", style = MaterialTheme.typography.labelMedium)
             }
@@ -334,40 +284,49 @@ private fun SettingsProfile(profile: UserProfile?, enabled: Boolean, onClick: ()
 }
 
 @Composable
-private fun ThemeChoice(mode: AppThemeMode, selected: Boolean, onClick: () -> Unit, modifier: Modifier) {
+private fun ThemeToggle(dark: Boolean, onCheckedChange: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val dark = mode == AppThemeMode.DARK
-    val previewBackground = if (dark) Color(0xFF171717) else Color(0xFFFAFAFA)
-    val previewInk = if (dark) Color(0xFFE6E6E6) else Color(0xFF222222)
-    Column(
-        modifier = modifier
-            .clip(MaterialTheme.shapes.medium)
-            .border(1.dp, if (selected) colors.primary else colors.outlineVariant, MaterialTheme.shapes.medium)
-            .selectable(selected, role = Role.RadioButton, onClick = onClick)
-            .padding(9.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+    val modeLabel = if (dark) "Dark mode" else "Light mode"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .toggleable(dark, role = Role.Switch, onValueChange = onCheckedChange)
+            .semantics {
+                contentDescription = "Appearance"
+                stateDescription = modeLabel
+            }
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-                .background(previewBackground, RoundedCornerShape(8.dp))
-                .border(1.dp, colors.outlineVariant, RoundedCornerShape(8.dp))
-                .padding(9.dp)
-                .clearAndSetSemantics {},
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(Modifier.fillMaxWidth(0.42f).height(3.dp).background(previewInk, RoundedCornerShape(2.dp)))
-            Box(Modifier.fillMaxWidth().weight(1f).background(previewInk.copy(alpha = 0.2f), RoundedCornerShape(4.dp)))
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(mode.label, style = MaterialTheme.typography.labelLarge)
-            if (selected) Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(17.dp))
-        }
+        Text(
+            text = modeLabel,
+            modifier = Modifier.clearAndSetSemantics {},
+            style = MaterialTheme.typography.bodyLarge,
+            color = colors.onSurface
+        )
+        Switch(
+            checked = dark,
+            onCheckedChange = null,
+            thumbContent = {
+                Crossfade(targetState = dark, animationSpec = tween(180), label = "Theme icon") { showMoon ->
+                    Icon(
+                        imageVector = if (showMoon) Icons.Filled.DarkMode else Icons.Filled.LightMode,
+                        contentDescription = null,
+                        modifier = Modifier.size(SwitchDefaults.IconSize)
+                    )
+                }
+            },
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = colors.onPrimary,
+                checkedTrackColor = colors.primary,
+                checkedIconColor = colors.primary,
+                uncheckedThumbColor = colors.primary,
+                uncheckedTrackColor = colors.surfaceContainerHighest,
+                uncheckedIconColor = colors.onPrimary
+            )
+        )
     }
 }
 

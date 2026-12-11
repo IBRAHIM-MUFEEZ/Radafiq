@@ -196,22 +196,25 @@ private fun appStyle(
     letterSpacing: Float = 0f
 ): TextStyle {
     return base.copy(
+        fontFamily = FontFamily.Default,
         fontWeight = weight,
         letterSpacing = letterSpacing.sp
     )
 }
 
 private val RadafiqTypography = Typography(
+    displayLarge = appStyle(BaseTypography.displayLarge, FontWeight.Normal),
+    displayMedium = appStyle(BaseTypography.displayMedium, FontWeight.Normal),
     displaySmall = appStyle(BaseTypography.displaySmall, FontWeight.SemiBold, -0.8f),
     headlineLarge = BaseTypography.headlineLarge.copy(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, fontSize = 38.sp,
+        fontFamily = FontFamily.Default, fontWeight = FontWeight.Normal, fontSize = 38.sp,
         lineHeight = 42.sp, letterSpacing = (-1.5).sp
     ),
     headlineMedium = BaseTypography.headlineMedium.copy(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, letterSpacing = (-0.8).sp
+        fontFamily = FontFamily.Default, fontWeight = FontWeight.Normal, letterSpacing = (-0.8).sp
     ),
     headlineSmall = BaseTypography.headlineSmall.copy(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Medium, letterSpacing = (-0.45).sp
+        fontFamily = FontFamily.Default, fontWeight = FontWeight.Medium, letterSpacing = (-0.45).sp
     ),
     titleLarge = appStyle(BaseTypography.titleLarge, FontWeight.SemiBold, 0.01f),
     titleMedium = appStyle(BaseTypography.titleMedium, FontWeight.SemiBold, 0.01f),

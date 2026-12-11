@@ -280,12 +280,22 @@ class StatementGenerator(private val context: Context) {
                 drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
                 pdfDocument.finishPage(page)
 
-                val fileName = "statement_${customer.name.replace(" ", "_")}_${System.currentTimeMillis()}.pdf"
-                val file = File(context.cacheDir, fileName)
-                pdfDocument.writeTo(file.outputStream())
-                pdfDocument.close()
-
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val safeName = customer.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
+                    .trim('_', '.').take(60).ifBlank { "customer" }
+                val statements = File(context.cacheDir, "statements")
+                check(statements.isDirectory || statements.mkdirs() || statements.isDirectory) {
+                    "Could not prepare statement storage."
+                }
+                val file = File.createTempFile("statement_${safeName}_", ".pdf", statements)
+                try {
+                    file.outputStream().use(pdfDocument::writeTo)
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                } catch (e: Exception) {
+                    file.delete()
+                    throw e
+                } finally {
+                    pdfDocument.close()
+                }
             }
         }
     }
