@@ -95,7 +95,7 @@ internal fun LedgerBackBar(
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
-    Column {
+    Column(modifier = Modifier.background(colors.background)) {
         TopAppBar(
             title = {
                 Column {
@@ -124,8 +124,8 @@ internal fun LedgerBackBar(
             },
             actions = actions,
             colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = colors.background,
-                scrolledContainerColor = colors.background
+                containerColor = Color.Transparent,
+                scrolledContainerColor = Color.Transparent
             )
         )
         HorizontalDivider(color = colors.outlineVariant)

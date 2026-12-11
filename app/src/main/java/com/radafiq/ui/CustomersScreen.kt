@@ -83,6 +83,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -172,7 +173,6 @@ fun CustomersScreen(
     val customers by vm.customers.collectAsState()
     val deletedCustomers by vm.deletedCustomers.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
-    val confirmation = rememberOperationConfirmation()
     var viewMode by rememberSaveable { mutableStateOf(CustomerViewMode.ACTIVE) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
 
@@ -229,17 +229,6 @@ fun CustomersScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
-    // Rotating animation for sync icon
-    val infiniteTransition = rememberInfiniteTransition(label = "sync-rotate")
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sync-angle"
-    )
     val isSyncing = syncStatus.state == MainViewModel.SyncState.SYNCING
 
     val hasAlphabetIndex = viewMode == CustomerViewMode.ACTIVE && searchQuery.isBlank() && indexLetters.isNotEmpty()
@@ -264,9 +253,14 @@ fun CustomersScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
+                        OutlinedButton(
                             onClick = onAddCustomer,
                             shape = MaterialTheme.shapes.medium,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                contentColor = if (LocalRadafiqDarkTheme.current) Color.White else Color.Black
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier.weight(1f).heightIn(min = 49.dp)
                         ) {
                             Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
@@ -274,21 +268,28 @@ fun CustomersScreen(
                             Text("Add customer")
                         }
                         OutlinedIconButton(
-                            onClick = {
-                                confirmation.request(
-                                    "Sync to Google Drive?",
-                                    "This uploads your current ledger and updates your existing Drive backup.",
-                                    "Sync to Drive"
-                                ) { vm.triggerSync() }
-                            },
+                            onClick = vm::triggerSync,
                             enabled = !isSyncing,
                             shape = MaterialTheme.shapes.medium,
                             modifier = Modifier.size(49.dp)
                         ) {
+                            val iconModifier = if (isSyncing) {
+                                val transition = rememberInfiniteTransition(label = "Ledger sync")
+                                val rotation by transition.animateFloat(
+                                    initialValue = 0f,
+                                    targetValue = 360f,
+                                    animationSpec = infiniteRepeatable(
+                                        animation = tween(800, easing = LinearEasing),
+                                        repeatMode = RepeatMode.Restart
+                                    ),
+                                    label = "Sync icon rotation"
+                                )
+                                Modifier.rotate(rotation)
+                            } else Modifier
                             Icon(
                                 imageVector = Icons.Default.Refresh,
-                                contentDescription = "Sync to Drive",
-                                modifier = if (isSyncing) Modifier.rotate(rotation) else Modifier
+                                contentDescription = "Sync ledger",
+                                modifier = iconModifier
                             )
                         }
                     }
@@ -838,9 +839,9 @@ fun CustomerCard(
                                 SplitTransactionRow(
                                     group = group,
                                     runningBalance = bal,
-                                    onDeleteAll = { group.splits.forEach { vm.deleteTransaction(it.id) } },
+                                    onDeleteAll = { vm.deleteSplitTransactions(customer.id, group.key) },
                                     onSettledChangeAll = { settled ->
-                                        group.splits.forEach { vm.toggleTransactionSettled(it.id, settled) }
+                                        vm.setTransactionsSettled(group.splits.map { it.id }, settled)
                                     },
                                     onSettledChange = { txnId, settled -> vm.toggleTransactionSettled(txnId, settled) },
                                     onPartialPayment = { txnId, amount -> vm.addPartialPayment(txnId, amount) },
@@ -925,7 +926,7 @@ fun CustomerCard(
                 )
                 showAddTransaction = false
             },
-            onSaveSplit = { transactionName, transactionDate, splits ->
+            onSaveSplit = { transactionName, transactionDate, _, splits ->
                 vm.addSplitTransactions(
                     customerId = customer.id,
                     customerName = customer.name,
@@ -973,13 +974,14 @@ fun CustomerCard(
                 )
                 transactionToEdit = null
             },
-            onSaveSplit = if (transaction.isEmi) { transactionName, transactionDate, splits ->
+            onSaveSplit = if (transaction.isEmi && !transaction.isSplit && !transaction.isSettled && transaction.partialPaidAmount == 0.0) { transactionName, transactionDate, dueDate, splits ->
                 vm.convertEmiInstallmentToSplit(
                     originalTransactionId = transaction.id,
                     customerId = customer.id,
                     customerName = customer.name,
                     transactionName = transactionName,
                     transactionDate = transactionDate,
+                    dueDate = dueDate,
                     emiGroupId = transaction.emiGroupId,
                     emiIndex = transaction.emiIndex,
                     emiTotal = transaction.emiTotal,
@@ -1031,7 +1033,6 @@ fun CustomerCard(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    android.util.Log.d("DeleteTxn", "CustomerCard dialog confirm tapped: id='${txn.id}' name='${txn.name}'")
                     vm.deleteTransaction(txn.id)
                     transactionToDelete = null
                 }) {
@@ -1290,46 +1291,33 @@ fun CustomerDetailScreen(
     // Holds the breakdown row for which the payment dialog is open
     var accountPayTarget by remember { mutableStateOf<AccountBreakdown?>(null) }
     var accountPayAmount by remember { mutableStateOf("") }
-    // Per-account saving flag — only the tapped row shows spinner
     var accountPaySavingId by remember { mutableStateOf<String?>(null) }
+    var accountPayError by remember { mutableStateOf<String?>(null) }
 
-    /**
-     * Distribute [paymentAmount] across all unsettled transactions for [accountId],
-     * sorted oldest-first. Greedily settles transactions that are fully covered and
-     * applies a partial payment to the first transaction that is only partially covered.
-     *
-     * Uses the *Await suspend variants so each Firestore write completes before the
-     * next one starts — preventing fire-and-forget race conditions.
-     * Amounts are rounded to 2 decimal places to eliminate floating-point residuals.
-     */
-    suspend fun applyAccountPayment(accountId: String, paymentAmount: Double) {
-        val today = LocalDate.now()
-        val unsettled = customer.transactions
-            .filter { t ->
-                t.accountId == accountId &&
-                !t.isSettled &&
-                t.isVisibleInTransactions(today)
-            }
-            .sortedBy { it.transactionDate }
-
-        // Round to paise to eliminate floating-point residuals (e.g. 0.000000001)
-        fun round(v: Double) = Math.round(v * 100).toDouble() / 100.0
-
-        var remaining = round(paymentAmount)
-        for (txn in unsettled) {
-            if (remaining <= 0.0) break
-            val due = round((txn.amount - txn.partialPaidAmount).coerceAtLeast(0.0))
-            if (due <= 0.0) continue
-            if (remaining >= due) {
-                // Fully covers — await the settle write before moving on
-                vm.toggleTransactionSettledAwait(txn.id, true)
-                remaining = round(remaining - due)
-            } else {
-                // Partially covers — await the partial payment write and stop
-                vm.addPartialPaymentAwait(txn.id, remaining)
-                remaining = 0.0
+    fun submitAccountPayment(accountId: String, amount: Double, onSuccess: () -> Unit = {}) {
+        if (accountPaySavingId != null) return
+        accountPaySavingId = accountId
+        coroutineScope.launch {
+            try {
+                vm.applyAccountPayment(customer.id, accountId, amount)
+                onSuccess()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                accountPayError = e.localizedMessage ?: "Could not record the payment. Try again."
+            } finally {
+                accountPaySavingId = null
             }
         }
+    }
+
+    accountPayError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { accountPayError = null },
+            title = { Text("Payment failed") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { accountPayError = null }) { Text("OK") } }
+        )
     }
 
     val liveSummary = customer
@@ -1415,7 +1403,10 @@ fun CustomerDetailScreen(
                             color = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable { showPaidBreakdown = true }
+                                .clickable {
+                                    vm.loadAllSettlementHistory(customer)
+                                    showPaidBreakdown = true
+                                }
                         )
                         MetricPill(
                             label = "Balance",
@@ -1577,7 +1568,7 @@ fun CustomerDetailScreen(
                                                     horizontal = 12.dp, vertical = 4.dp
                                                 ),
                                                 border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
-                                                enabled = accountPaySavingId != breakdown.accountId
+                                                enabled = accountPaySavingId == null
                                             ) {
                                                 Text(
                                                     "Partial Pay",
@@ -1593,31 +1584,21 @@ fun CustomerDetailScreen(
                                                         "Apply ${formatMoney(breakdown.totalDue)} to ${breakdown.accountName} for ${customer.name}.",
                                                         "Record payment"
                                                     ) {
-                                                        coroutineScope.launch {
-                                                            accountPaySavingId = breakdown.accountId
-                                                            try {
-                                                                applyAccountPayment(
-                                                                    breakdown.accountId,
-                                                                    breakdown.totalDue
-                                                                )
-                                                            } finally {
-                                                                accountPaySavingId = null
-                                                            }
-                                                        }
+                                                        submitAccountPayment(breakdown.accountId, breakdown.totalDue)
                                                     }
                                                 },
                                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(
                                                     horizontal = 12.dp, vertical = 4.dp
                                                 ),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = accent
+                                                    containerColor = accent,
+                                                    contentColor = contentColorFor(accent)
                                                 ),
-                                                enabled = accountPaySavingId != breakdown.accountId
+                                                enabled = accountPaySavingId == null
                                             ) {
                                                 Text(
                                                     if (accountPaySavingId == breakdown.accountId) "Saving…" else "Full Payment",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color.White
+                                                    style = MaterialTheme.typography.labelSmall
                                                 )
                                             }
                                         }
@@ -1825,9 +1806,9 @@ fun CustomerDetailScreen(
                                 SplitTransactionRow(
                                     group = group,
                                     runningBalance = runningBal,
-                                    onDeleteAll = { group.splits.forEach { vm.deleteTransaction(it.id) } },
+                                    onDeleteAll = { vm.deleteSplitTransactions(customer.id, group.key) },
                                     onSettledChangeAll = { settled ->
-                                        group.splits.forEach { vm.toggleTransactionSettled(it.id, settled) }
+                                        vm.setTransactionsSettled(group.splits.map { it.id }, settled)
                                     },
                                     onSettledChange = { txnId, settled -> vm.toggleTransactionSettled(txnId, settled) },
                                     onPartialPayment = { txnId, amount -> vm.addPartialPayment(txnId, amount) },
@@ -1954,7 +1935,7 @@ fun CustomerDetailScreen(
                 )
                 showAddTransaction = false
             },
-            onSaveSplit = { transactionName, transactionDate, splits ->
+            onSaveSplit = { transactionName, transactionDate, _, splits ->
                 vm.addSplitTransactions(
                     customerId = customer.id,
                     customerName = customer.name,
@@ -2002,13 +1983,14 @@ fun CustomerDetailScreen(
                 )
                 transactionToEdit = null
             },
-            onSaveSplit = if (transaction.isEmi) { transactionName, transactionDate, splits ->
+            onSaveSplit = if (transaction.isEmi && !transaction.isSplit && !transaction.isSettled && transaction.partialPaidAmount == 0.0) { transactionName, transactionDate, dueDate, splits ->
                 vm.convertEmiInstallmentToSplit(
                     originalTransactionId = transaction.id,
                     customerId = customer.id,
                     customerName = customer.name,
                     transactionName = transactionName,
                     transactionDate = transactionDate,
+                    dueDate = dueDate,
                     emiGroupId = transaction.emiGroupId,
                     emiIndex = transaction.emiIndex,
                     emiTotal = transaction.emiTotal,
@@ -2032,7 +2014,6 @@ fun CustomerDetailScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    android.util.Log.d("DeleteTxn", "Dialog confirm tapped: id='${txn.id}' name='${txn.name}'")
                     vm.deleteTransaction(txn.id)
                     transactionToDelete = null
                 }) {
@@ -2147,8 +2128,12 @@ fun CustomerDetailScreen(
     }
 
     if (showPaidBreakdown) {
+        val history by vm.allSettlementHistory.collectAsState()
+        val historyLoading by vm.allSettlementHistoryLoading.collectAsState()
         PaidBreakdownDialog(
             customer = customer,
+            history = history,
+            historyLoading = historyLoading,
             onDismiss = { showPaidBreakdown = false }
         )
     }
@@ -2204,14 +2189,8 @@ fun CustomerDetailScreen(
                             "Apply ${formatMoney(amount)} to the oldest unpaid transactions for ${target.accountName}.",
                             "Record payment"
                         ) {
-                            coroutineScope.launch {
-                                accountPaySavingId = target.accountId
-                                try {
-                                    applyAccountPayment(target.accountId, amount)
-                                } finally {
-                                    accountPaySavingId = null
-                                    accountPayTarget = null
-                                }
+                            submitAccountPayment(target.accountId, amount) {
+                                accountPayTarget = null
                             }
                         }
                     },
@@ -2604,7 +2583,6 @@ fun TransactionRow(
                             )
                         }
                         IconButton(onClick = {
-                            android.util.Log.d("DeleteTxn", "Delete icon tapped: id='${transaction.id}' name='${transaction.name}'")
                             onDelete()
                         }, modifier = Modifier.size(32.dp)) {
                             Icon(
@@ -2749,14 +2727,13 @@ private fun PartialPaymentDialog(
     onDismiss: () -> Unit,
     onSave: (String) -> Unit
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
     val confirmation = rememberOperationConfirmation()
     var dueAmount by remember { mutableStateOf("") }
     val remaining = (transaction.amount - transaction.partialPaidAmount).coerceAtLeast(0.0)
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = if (useDarkTheme) Color(0xFF141430) else MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
         title = {
@@ -2815,10 +2792,9 @@ fun SettlementHistoryDialog(
     loading: Boolean,
     onDismiss: () -> Unit
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = if (useDarkTheme) Color(0xFF141430) else MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
         title = {
@@ -2907,10 +2883,9 @@ private fun AllSettlementHistoryDialog(
     loading: Boolean,
     onDismiss: () -> Unit
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = if (useDarkTheme) Color(0xFF141430) else MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
         title = {
@@ -3058,6 +3033,7 @@ fun TransactionEditorDialog(
     onSaveSplit: ((
         transactionName: String,
         transactionDate: String,
+        dueDate: String,
         splits: List<SplitEntry>
     ) -> Unit)? = null,
     onSaveEmi: ((
@@ -3072,7 +3048,6 @@ fun TransactionEditorDialog(
     ) -> Unit)? = null,
     vm: MainViewModel = viewModel()
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
     val availableKinds = remember(selectedAccountIds, transaction?.accountKind) {
         selectedAccountKinds(selectedAccountIds, transaction?.accountKind)
     }
@@ -3218,7 +3193,7 @@ fun TransactionEditorDialog(
     val confirmation = rememberOperationConfirmation()
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = if (useDarkTheme) Color(0xFF121212) else MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
         title = {
             Text(
                 text = if (transaction == null) "Add Transaction" else "Edit Transaction",
@@ -3465,10 +3440,10 @@ fun TransactionEditorDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(24.dp))
-                        .background(if (useDarkTheme) Color(0xFF1A1A35) else Color(0xFFFFFFFF).copy(alpha = 0.62f))
+                        .background(MaterialTheme.colorScheme.surface)
                         .border(
                             width = 1.dp,
-                            color = if (useDarkTheme) Color(0xFF3A3A6A).copy(alpha = 0.5f) else Color(0xFFD0D0E8).copy(alpha = 0.5f),
+                            color = MaterialTheme.colorScheme.outlineVariant,
                             shape = RoundedCornerShape(24.dp)
                         )
                         .padding(horizontal = 18.dp, vertical = 20.dp)
@@ -3633,7 +3608,7 @@ fun TransactionEditorDialog(
                                 var showEmiDatePickerIndex by remember { mutableStateOf<Int?>(null) }
 
                                 repeat(emiMonthsInt) { i ->
-                                    val autoDate = baseDate.plusMonths(i.toLong()).toString()
+                                    val autoDate = baseDate.plusMonths(i + 1L).toString()
                                     val displayDate = emiDateOverrides[i] ?: autoDate
                                     Row(
                                         modifier = Modifier
@@ -3712,13 +3687,13 @@ fun TransactionEditorDialog(
                     confirmation.request(title, message, action) saveTransaction@{
                         // EMI installment being converted to split
                         if (isEditingEmi && emiSplitEnabled && onSaveSplit != null) {
-                            onSaveSplit.invoke(transactionName, transactionDate, emiSplitEntries)
+                            onSaveSplit.invoke(transactionName, transactionDate, dueDate, emiSplitEntries)
                             onDismiss()
                             return@saveTransaction
                         }
                         if (splitEnabled && transaction == null) {
                             // Save as split transactions — amount comes from split entries
-                            onSaveSplit?.invoke(transactionName, transactionDate, splitEntries)
+                            onSaveSplit?.invoke(transactionName, transactionDate, "", splitEntries)
                             vm.clearDraftTransaction()
                             onDismiss()
                             return@saveTransaction
@@ -3759,10 +3734,13 @@ fun TransactionEditorDialog(
                 enabled = transactionName.isNotBlank() &&
                     transactionDate.isNotBlank() &&
                     (isEditingEmi && emiSplitEnabled && onSaveSplit != null &&
-                        emiSplitEntries.count { (it.amount.toDoubleOrNull() ?: 0.0) > 0.0 } >= 1 ||
+                        validSplitEntries(emiSplitEntries, minimum = 2) &&
+                        kotlin.math.abs(emiSplitEntries.sumOf { it.amount.toDoubleOrNull() ?: 0.0 } - transaction.amount) < 0.005 ||
                      splitEnabled && transaction == null && onSaveSplit != null &&
-                        splitEntries.count { (it.amount.toDoubleOrNull() ?: 0.0) > 0.0 } >= 2 ||
-                     !splitEnabled && !(isEditingEmi && emiSplitEnabled) && calculatedAmount != null &&
+                        validSplitEntries(splitEntries, minimum = 2) ||
+                     !splitEnabled && !(isEditingEmi && emiSplitEnabled) &&
+                        calculatedAmount != null && calculatedAmount >= 0.01 &&
+                        calculatedAmount >= (transaction?.partialPaidAmount ?: 0.0) &&
                         (selectedKind == AccountKind.PERSON && personName.isNotBlank() ||
                          selectedKind != AccountKind.PERSON && selectedAccount != null)) &&
                     (!emiEnabled || emiMonthsInt != null)
@@ -3826,10 +3804,8 @@ private fun CalculatorPad(
     onExpressionChange: (String) -> Unit,
     calculatedAmount: Double?
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
-
-    val buttonBg = if (useDarkTheme) Color(0xFF2A2A50) else MaterialTheme.colorScheme.surface.copy(alpha = 0.58f)
-    val buttonBorder = if (useDarkTheme) Color(0xFF3A3A6A).copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.48f)
+    val buttonBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val buttonBorder = MaterialTheme.colorScheme.outlineVariant
 
     val rows = listOf(
         listOf("7", "8", "9", "/"),
@@ -4914,12 +4890,18 @@ private fun TransactionTypeDropdown(
     }
 }
 
-private fun trimAmount(value: Double): String {
-    return if (value % 1.0 == 0.0) {
-        value.toLong().toString()
-    } else {
-        value.toString()
+private fun validSplitEntries(entries: List<SplitEntry>, minimum: Int): Boolean {
+    val funded = entries.filter { it.amount.isNotBlank() }
+    return funded.size >= minimum && funded.all { entry ->
+        val amount = entry.amount.toDoubleOrNull()
+        amount != null && amount.isFinite() && amount >= 0.01 &&
+            if (entry.accountKind == AccountKind.PERSON) entry.personName.isNotBlank()
+            else entry.accountId.isNotBlank() && entry.accountName.isNotBlank()
     }
+}
+
+internal fun trimAmount(value: Double): String {
+    return java.math.BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
 }
 
 private fun formatMonthYear(isoDate: String): String {
@@ -4968,9 +4950,9 @@ internal fun DatePickerDialog(
     }
 }
 
-private data class AmountEvaluation(val value: Double? = null, val error: String? = null)
+internal data class AmountEvaluation(val value: Double? = null, val error: String? = null)
 
-private fun evaluateAmountExpression(expression: String): AmountEvaluation {
+internal fun evaluateAmountExpression(expression: String): AmountEvaluation {
     if ("++" in expression.filterNot(Char::isWhitespace)) {
         return AmountEvaluation(error = "Invalid amount. Use a single + between amounts.")
     }
@@ -5384,9 +5366,10 @@ private fun ShareStatementDialog(
 @Composable
 private fun PaidBreakdownDialog(
     customer: CustomerSummary,
+    history: List<com.radafiq.data.models.CustomerSettlementEntry>,
+    historyLoading: Boolean,
     onDismiss: () -> Unit
 ) {
-    val useDarkTheme = LocalRadafiqDarkTheme.current
     val today = LocalDate.now()
 
     data class PaidEntry(
@@ -5399,37 +5382,33 @@ private fun PaidBreakdownDialog(
         val date: String
     )
 
-    val paidEntries = remember(customer.snapshotVersion) {
-        val visible = customer.transactions.filter { it.isVisibleInTransactions(today) }
-        val entries = mutableListOf<PaidEntry>()
-        for (t in visible) {
-            if (t.isSettled) {
-                entries.add(
-                    PaidEntry(
-                        transactionName = t.name,
-                        accountName = t.accountName,
-                        accountKind = t.accountKind,
-                        paidAmount = t.amount,
-                        totalAmount = t.amount,
-                        isFullyPaid = true,
-                        date = t.settledDate.ifEmpty { t.transactionDate }
-                    )
-                )
-            } else if (t.partialPaidAmount > 0.0) {
-                entries.add(
-                    PaidEntry(
-                        transactionName = t.name,
-                        accountName = t.accountName,
-                        accountKind = t.accountKind,
-                        paidAmount = t.partialPaidAmount,
-                        totalAmount = t.amount,
-                        isFullyPaid = false,
-                        date = t.transactionDate
-                    )
-                )
+    val paidEntries = remember(customer.snapshotVersion, history, today) {
+        val historyByTransaction = history.filter { it.type == "partial" && it.amount > 0.0 }
+            .sortedByDescending { it.timestamp }.groupBy { it.base.transactionId }
+        buildList {
+            customer.transactions.filter { it.isVisibleInTransactions(today) }.forEach { transaction ->
+                val partialPaid = transaction.partialPaidAmount.coerceIn(0.0, transaction.amount)
+                var unallocatedPayment = partialPaid
+                val partialEvents = historyByTransaction[transaction.id].orEmpty()
+                for (event in partialEvents) {
+                    val applied = minOf(unallocatedPayment, event.amount)
+                    if (applied <= 0.005) break
+                    add(PaidEntry(transaction.name, transaction.accountName, transaction.accountKind,
+                        applied, transaction.amount, false, event.date.ifBlank { "Unknown date" }))
+                    unallocatedPayment -= applied
+                }
+                if (unallocatedPayment > 0.005) {
+                    val paymentDate = if (partialEvents.isEmpty()) transaction.lastPartialPaymentDate else ""
+                    add(PaidEntry(transaction.name, transaction.accountName, transaction.accountKind,
+                        unallocatedPayment, transaction.amount, false, paymentDate.ifBlank { "Unknown date" }))
+                }
+                val finalPayment = transaction.amount - partialPaid
+                if (transaction.isSettled && finalPayment > 0.005) {
+                    add(PaidEntry(transaction.name, transaction.accountName, transaction.accountKind,
+                        finalPayment, transaction.amount, true, transaction.settledDate.ifBlank { "Unknown date" }))
+                }
             }
-        }
-        entries.sortedByDescending { it.date }
+        }.sortedByDescending { it.date }
     }
 
     val groupedByAccount = remember(paidEntries) {
@@ -5442,7 +5421,7 @@ private fun PaidBreakdownDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = if (useDarkTheme) Color(0xFF141430) else MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
         title = {
@@ -5468,6 +5447,9 @@ private fun PaidBreakdownDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
+                if (historyLoading) {
+                    androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 if (paidEntries.isNotEmpty()) {
                     Row(
                         modifier = Modifier

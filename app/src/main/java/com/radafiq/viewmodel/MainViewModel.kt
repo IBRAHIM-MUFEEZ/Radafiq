@@ -9,6 +9,9 @@ import com.radafiq.data.backup.BackupJsonSerializer
 import com.radafiq.data.backup.DriveBackupRepository
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.AppData
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.Source
 import com.radafiq.data.models.CardSummary
 import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.CustomerSummary
@@ -26,7 +29,9 @@ import com.radafiq.data.settings.AppSettingsRepository
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +41,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 /** Persists in-progress transaction form state across lock/unlock cycles. */
 data class DraftTransactionState(
@@ -187,10 +194,10 @@ sealed class TransferEvent {
     ) : TransferEvent()
 }
 
-/** Unique grouping key for deduplication — splitGroupId, emiGroupId, or plain transaction id. */
+/** Group EMI plans first so a split installment stays part of its plan. */
 fun CustomerTransaction.groupKey(): String = when {
-    splitGroupId.isNotBlank() -> "s:$splitGroupId"
     emiGroupId.isNotBlank() -> "e:$emiGroupId"
+    splitGroupId.isNotBlank() -> "s:$splitGroupId"
     else -> "t:$id"
 }
 
@@ -226,6 +233,8 @@ class MainViewModel(
     // ── Transfer event channel (signals UI when Firestore write completes) ──────────
     private val _transferEvents = Channel<TransferEvent>(Channel.BUFFERED)
     val transferEvents = _transferEvents.receiveAsFlow()
+    private val ledgerErrorMessages = Channel<String>(Channel.BUFFERED)
+    val ledgerErrors = ledgerErrorMessages.receiveAsFlow()
 
     fun loadTransferHistory(transactionId: String) {
         viewModelScope.launch {
@@ -390,6 +399,7 @@ class MainViewModel(
     data class SyncStatus(val state: SyncState = SyncState.IDLE, val message: String = "")
     private val _syncStatus = MutableStateFlow(SyncStatus())
     val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
+    private var syncJob: Job? = null
     private var syncStatusResetJob: Job? = null
 
     private var autoBackupJob: Job? = null
@@ -402,9 +412,8 @@ class MainViewModel(
     // BUG-45: Use AtomicBoolean for thread-safe concurrent state updates
     @Volatile
     private var hasObservedInitialSnapshot = false
-    // Snapshots to skip after restore (our own writes echo back as Firestore snapshots)
-    // BUG-32: Use synchronized blocks to protect snapshotsToSkip from race conditions
-    private var snapshotsToSkip = 0
+    private val restoreMutex = Mutex()
+    private var restoreInProgress = false
     private var firestoreListeners: List<com.google.firebase.firestore.ListenerRegistration> = emptyList()
 
     // Call once from MainActivity to enable auto-backup
@@ -449,14 +458,14 @@ class MainViewModel(
      */
     fun reinitialize() {
         autoBackupJob?.cancel()
+        syncJob?.cancel()
+        syncStatusResetJob?.cancel()
+        _syncStatus.value = SyncStatus()
         _computeAggregatesJob?.cancel()
         // BUG-26: Remove old listeners before clearing to prevent memory leak
         firestoreListeners.forEach { it.remove() }
         firestoreListeners = emptyList()
         hasObservedInitialSnapshot = false
-        synchronized(this) {
-            snapshotsToSkip = 0
-        }
         _cards.value = emptyList()
         _customers.value = emptyList()
         _deletedCustomers.value = emptyList()
@@ -469,48 +478,14 @@ class MainViewModel(
         startAggregationFlow()
     }
 
-    /** Call before a restore so the echoed Firestore snapshots don't trigger auto-backup. */
-    fun suppressNextBackups(count: Int = 3) {
-        // BUG-32: Thread-safe increment — called on main thread before restore writes
-        // Use synchronized to ensure the counter is updated before any snapshot arrives
-        synchronized(this) {
-            snapshotsToSkip = (snapshotsToSkip + count).coerceAtLeast(0)
-        }
-    }
-
     private fun handleObservedAppData(appData: AppData) {
-        // BUG-45: Thread-safe check and set for initial snapshot
-        // Skip the very first snapshot (initial load — not a user change)
-        if (!hasObservedInitialSnapshot) {
-            synchronized(this) {
-                if (!hasObservedInitialSnapshot) {
-                    hasObservedInitialSnapshot = true
-                    _cards.value = appData.accounts
-                    _customers.value = appData.customers
-                    _deletedCustomers.value = appData.deletedCustomers
-                    return
-                }
-            }
-        }
-
-        // BUG-32: Thread-safe decrement — use synchronized to protect snapshotsToSkip
-        // Skip snapshots echoed back from our own restore writes — do NOT update data
-        val shouldSkip = synchronized(this) {
-            if (snapshotsToSkip > 0) {
-                snapshotsToSkip--
-                true
-            } else {
-                false
-            }
-        }
-        if (shouldSkip) return
-
+        val firstSnapshot = !hasObservedInitialSnapshot
+        hasObservedInitialSnapshot = true
         _cards.value = appData.accounts
         _customers.value = appData.customers
         _deletedCustomers.value = appData.deletedCustomers
 
-        // Every subsequent snapshot is a real data change — schedule backup
-        scheduleAutoBackup()
+        if (!firstSnapshot && !restoreInProgress) scheduleAutoBackup()
     }
 
     private fun scheduleAutoBackup() {
@@ -523,45 +498,41 @@ class MainViewModel(
     }
 
     private suspend fun performAutoBackup(context: Context) {
+        val user = FirebaseAuth.getInstance().currentUser ?: return
+        val email = user.email ?: return
+        val activeRepository = repository
         if (!driveOperationMutex.tryLock()) return
         try {
-            // 30-second hard timeout — prevents the backup job from hanging indefinitely
-            // when offline or on a weak connection, which was blocking snapshot delivery.
-            val uploaded = kotlinx.coroutines.withTimeout(30_000L) {
-                val token = CredentialManagerHelper.fetchDriveToken(context)
+            val uploaded = withTimeout(30_000L) {
+                val token = CredentialManagerHelper.fetchDriveToken(context, email)
                 if (token == null) return@withTimeout false
-                _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing...")
-                syncStatusResetJob?.cancel()
-                val payload = repository.exportBackup(
-                    profile = profileRepository?.exportProfileMap() ?: emptyMap(),
+                if (FirebaseAuth.getInstance().currentUser?.uid != user.uid) return@withTimeout false
+                val payload = activeRepository.exportBackup(
+                    profile = profileRepository?.exportProfileMap(Source.SERVER) ?: emptyMap(),
                     settings = mapOf(
                         "app" to (settingsRepository?.exportSettings() ?: emptyMap()),
                         "security" to (securityRepository?.exportSettings() ?: emptyMap())
-                    )
+                    ),
+                    source = Source.SERVER
                 )
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     val json = BackupJsonSerializer.toJson(payload)
-                    driveBackupRepository.uploadBackup(token, json).getOrThrow()
+                    if (FirebaseAuth.getInstance().currentUser?.uid != user.uid) false
+                    else {
+                        driveBackupRepository.uploadBackup(token, json).getOrThrow()
+                        true
+                    }
                 }
-                true
             }
-            if (!uploaded) return
-            recordDriveBackupCompleted()
-            setSyncResult(SyncState.SUCCESS, "Synced successfully.")
-        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            setSyncResult(SyncState.ERROR, "Sync timed out — will retry on next change.")
+            if (uploaded && FirebaseAuth.getInstance().currentUser?.uid == user.uid) {
+                recordDriveBackupCompleted()
+            }
+        } catch (_: TimeoutCancellationException) {
             android.util.Log.w("AutoBackup", "Auto-backup timed out")
-        } catch (e: java.net.UnknownHostException) {
-            setSyncResult(SyncState.ERROR, "No internet connection.")
-        } catch (e: java.net.SocketTimeoutException) {
-            setSyncResult(SyncState.ERROR, "Connection timed out.")
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            _syncStatus.value = SyncStatus()
+        } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            val msg = e.localizedMessage?.take(60) ?: "Sync failed."
-            setSyncResult(SyncState.ERROR, msg)
-            android.util.Log.w("AutoBackup", "Auto-backup failed: ${e.localizedMessage}", e)
+        } catch (_: Exception) {
+            android.util.Log.w("AutoBackup", "Auto-backup failed")
         } finally {
             driveOperationMutex.unlock()
         }
@@ -590,57 +561,33 @@ class MainViewModel(
         settingsRepository?.setLastDriveRestoreTime(currentTimestampLabel())
     }
 
-    /** Manual sync triggered from the customers tab sync button. */
+    /** Refresh the customer ledger from Firestore. */
     fun triggerSync() {
-        val context = appContext ?: run {
-            _syncStatus.value = SyncStatus(SyncState.ERROR, "App not ready. Try again.")
-            return
-        }
-        // BUG-26: Prevent concurrent sync operations
-        if (_syncStatus.value.state == SyncState.SYNCING) return
-        viewModelScope.launch {
-            if (!driveOperationMutex.tryLock()) return@launch
-            _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing...")
-            syncStatusResetJob?.cancel()
+        if (syncJob?.isActive == true) return
+        val activeRepository = repository
+        syncStatusResetJob?.cancel()
+        _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing ledger…")
+        syncJob = viewModelScope.launch {
             try {
-                val userId = LocalIdentityRepository.userId(context)
-                val token = kotlinx.coroutines.withTimeout(30_000L) {
-                    CredentialManagerHelper.fetchDriveToken(context)
+                withTimeout(12_000L) {
+                    restoreMutex.withLock { activeRepository.syncLedger() }
                 }
-                if (token == null) {
-                    setSyncResult(SyncState.ERROR, "To allow Drive access, use Back up to Drive in Settings.")
-                    return@launch
-                }
-                // Export from Firestore (uses await() internally — fine on any dispatcher)
-                val payload = repository.exportBackup(
-                    profile = profileRepository?.exportProfileMap() ?: emptyMap(),
-                    settings = mapOf(
-                        "app" to (settingsRepository?.exportSettings() ?: emptyMap()),
-                        "security" to (securityRepository?.exportSettings() ?: emptyMap())
-                    )
-                )
-                // Upload to Drive on IO (HttpURLConnection — must be off main thread)
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    check(LocalIdentityRepository.userId(context) == userId) { "The signed-in account changed." }
-                    val json = BackupJsonSerializer.toJson(payload)
-                    driveBackupRepository.uploadBackup(token, json).getOrThrow()
-                }
-                recordDriveBackupCompleted()
-                setSyncResult(SyncState.SUCCESS, "Synced successfully.")
-            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
-                setSyncResult(SyncState.ERROR, "Drive authorization timed out.")
-            } catch (e: java.net.UnknownHostException) {
-                setSyncResult(SyncState.ERROR, "No internet connection.")
-            } catch (e: java.net.SocketTimeoutException) {
-                setSyncResult(SyncState.ERROR, "Connection timed out.")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                _syncStatus.value = SyncStatus()
+                setSyncResult(SyncState.SUCCESS, "Ledger is up to date.")
+            } catch (_: TimeoutCancellationException) {
+                setSyncResult(SyncState.ERROR, "Ledger sync timed out. Try again.")
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val msg = e.localizedMessage?.take(60) ?: "Sync failed."
-                setSyncResult(SyncState.ERROR, msg)
+                val message = if (e is FirebaseFirestoreException &&
+                    e.code == FirebaseFirestoreException.Code.UNAVAILABLE
+                ) "Can't reach the ledger server. Check your connection and try again."
+                else "Couldn't sync the ledger. Try again."
+                setSyncResult(SyncState.ERROR, message)
+                android.util.Log.w("LedgerSync", "Ledger refresh failed", e)
             } finally {
-                driveOperationMutex.unlock()
+                if (repository === activeRepository && _syncStatus.value.state == SyncState.SYNCING) {
+                    _syncStatus.value = SyncStatus()
+                }
             }
         }
     }
@@ -654,38 +601,22 @@ class MainViewModel(
         }
     }
 
-    /** Full restore from a JSON string — awaits all writes. Suppresses echo backups. */
-    suspend fun restoreFromJson(
-        json: String,
-        profileRepo: UserProfileRepository,
-        settingsRepo: AppSettingsRepository,
-        securityRepo: AppSecurityRepository
-    ) {
-        val payload = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            com.radafiq.data.backup.BackupJsonSerializer.fromJson(json)
-        }
-        suppressNextBackups(3)
-        repository.restoreBackup(payload)
-        val profileMap = payload.profile.filterValues { it != null }.mapValues { it.value as Any }
-        profileRepo.restoreProfileMapAsync(profileMap)
-        settingsRepo.restoreSettings(
-            (payload.settings["app"] as? Map<*, *>)?.entries
-                ?.associate { it.key.toString() to it.value }.orEmpty()
-        )
-        securityRepo.restoreSettings(
-            (payload.settings["security"] as? Map<*, *>)?.entries
-                ?.associate { it.key.toString() to it.value }.orEmpty()
-        )
-        recordDriveRestoreCompleted()
-    }
     suspend fun exportBackup(
         profile: Map<String, Any?>,
-        settings: Map<String, Any?>
-    ) = repository.exportBackup(profile = profile, settings = settings)
+        settings: Map<String, Any?>,
+        source: Source = Source.SERVER
+    ) = repository.exportBackup(profile = profile, settings = settings, source = source)
 
     /** Restore backup using the ViewModel's own repository — awaits all Firestore writes. */
-    suspend fun restoreBackup(payload: FirestoreBackupPayload) =
-        repository.restoreBackup(payload)
+    suspend fun restoreBackup(payload: FirestoreBackupPayload) = restoreMutex.withLock {
+        restoreInProgress = true
+        autoBackupJob?.cancel()
+        try {
+            repository.restoreBackup(payload)
+        } finally {
+            restoreInProgress = false
+        }
+    }
 
     private fun currentTimestampLabel(): String {
         return LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd MMM yyyy, hh:mm a"))
@@ -701,24 +632,24 @@ class MainViewModel(
     }
 
     fun deleteCustomer(customerId: String, customerName: String) {
-        viewModelScope.launch {
+        launchLedgerWrite("Could not move the customer to the recycle bin.") {
             repository.deleteCustomer(customerId = customerId, customerName = customerName)
         }
     }
 
     fun restoreCustomer(customerId: String) {
-        viewModelScope.launch { repository.restoreCustomer(customerId) }
+        launchLedgerWrite("Could not restore the customer.") { repository.restoreCustomer(customerId) }
     }
 
     fun permanentlyDeleteCustomer(customerId: String, customerName: String) {
-        viewModelScope.launch {
+        launchLedgerWrite("Could not finish deleting the customer. Check the recycle bin and retry.") {
             repository.permanentlyDeleteCustomer(customerId = customerId, customerName = customerName)
         }
     }
 
     fun updateCustomerDueAmount(customerId: String, customerName: String, amount: String) {
-        val parsedAmount = amount.toDoubleOrNull() ?: return
-        viewModelScope.launch {
+        val parsedAmount = amount.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return
+        launchLedgerWrite("Could not update the customer balance.") {
             repository.updateCustomerDueAmount(
                 customerId = customerId,
                 customerName = customerName,
@@ -736,13 +667,13 @@ class MainViewModel(
         reminderEmail: String,
         reminderWhatsApp: String
     ) {
-        val parsedAmount = amount.toDoubleOrNull() ?: return
+        val parsedAmount = amount.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 } ?: return
         // FIX-5: Validate due date format before writing to Firestore
         val trimmedDueDate = dueDate.trim()
         if (trimmedDueDate.isNotBlank()) {
             val parsed = runCatching { java.time.LocalDate.parse(trimmedDueDate) }.getOrNull()
             if (parsed == null) {
-                android.util.Log.w("MainViewModel", "updateCreditCardDue: invalid date '$trimmedDueDate' — aborting")
+                android.util.Log.w("MainViewModel", "Account due date was invalid")
                 return
             }
         }
@@ -782,7 +713,7 @@ class MainViewModel(
     ) {
         val parsedAmount = amount.toDoubleOrNull() ?: return
         // BUG-36: Validate required fields before writing to Firestore
-        if (parsedAmount <= 0.0) return
+        if (!parsedAmount.isFinite() || parsedAmount <= 0.0) return
         if (customerId.isBlank()) return
         if (transactionName.isBlank()) return
         // For non-person accounts, accountId must be non-blank
@@ -878,7 +809,7 @@ class MainViewModel(
     ) {
         val parsedAmount = amount.toDoubleOrNull() ?: return
         // BUG-36: Validate required fields before writing to Firestore
-        if (parsedAmount <= 0.0) return
+        if (!parsedAmount.isFinite() || parsedAmount <= 0.0) return
         if (transactionId.isBlank()) return
         if (transactionName.isBlank()) return
         val safeDate = transactionDate.ifBlank { LocalDate.now().toString() }
@@ -909,8 +840,20 @@ class MainViewModel(
         }
     }
 
+    fun deleteSplitTransactions(customerId: String, groupId: String) {
+        val customer = _customers.value.find { it.id == customerId } ?: return
+        val ids = customer.transactions.filter { it.splitGroupId == groupId }.map { it.id }
+        deleteTransactions(ids)
+    }
+
+    fun deleteTransactions(transactionIds: List<String>) {
+        if (transactionIds.isEmpty()) return
+        launchLedgerWrite("Could not delete the entries. Try again.") {
+            repository.deleteTransactions(transactionIds)
+        }
+    }
+
     fun deleteTransaction(transactionId: String) {
-        android.util.Log.d("DeleteTxn", "deleteTransaction called: id='$transactionId'")
         if (transactionId.isBlank() || transactionId.startsWith("optimistic_")) {
             android.util.Log.w("DeleteTxn", "Skipped: blank or temp id")
             return
@@ -919,9 +862,10 @@ class MainViewModel(
         viewModelScope.launch {
             try {
                 repository.deleteTransaction(transactionId)
-                android.util.Log.d("DeleteTxn", "Firestore delete SUCCESS: $transactionId")
-            } catch (e: Exception) {
-                android.util.Log.e("DeleteTxn", "Firestore delete FAILED: $transactionId — ${e.localizedMessage}", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                android.util.Log.e("DeleteTxn", "Could not delete the transaction")
             }
         }
     }
@@ -1008,88 +952,53 @@ class MainViewModel(
      * transactionDate is derived from dueDate at read time — no extra write needed.
      */
     fun updateEmiDueDate(transactionIds: List<String>, dueDate: String) {
-        if (transactionIds.isEmpty() || dueDate.isBlank()) return
-        viewModelScope.launch {
-            transactionIds.forEach { id ->
-                try {
-                    repository.updateEmiDueDate(id, dueDate)
-                } catch (e: Exception) {
-                    android.util.Log.e("EMI", "Failed to update dueDate for $id: ${e.localizedMessage}", e)
-                }
-            }
+        if (transactionIds.isEmpty() || runCatching { LocalDate.parse(dueDate) }.isFailure) return
+        launchLedgerWrite("Could not update the installment due date.") {
+            repository.updateEmiDueDate(transactionIds, dueDate)
         }
     }
 
     fun addPartialPayment(transactionId: String, amount: String) {
         val parsedAmount = amount.toDoubleOrNull() ?: return
-        if (parsedAmount <= 0.0) return
-        val transaction = _customers.value
-            .flatMap { it.transactions }
-            .find { it.id == transactionId }
-        if (transaction != null) {
-            val maxAllowed = (transaction.amount - transaction.partialPaidAmount).coerceAtLeast(0.0)
-            if (maxAllowed <= 0.0) return
-            val safeAmount = parsedAmount.coerceAtMost(maxAllowed)
-            // Optimistic update
-            optimisticallyUpdateTransaction(transactionId) { old ->
-                old.copy(partialPaidAmount = old.partialPaidAmount + safeAmount)
-            }
-            viewModelScope.launch {
-                repository.addPartialPayment(
-                    transactionId = transactionId,
-                    amount = safeAmount,
-                    date = LocalDate.now().toString()
-                )
-            }
-        } else {
-            viewModelScope.launch {
-                repository.addPartialPayment(
-                    transactionId = transactionId,
-                    amount = parsedAmount,
-                    date = LocalDate.now().toString()
-                )
-            }
+        if (!parsedAmount.isFinite() || parsedAmount < 0.01) return
+        launchLedgerWrite("Could not record the payment.") {
+            repository.addPartialPayment(transactionId, parsedAmount, LocalDate.now().toString())
         }
     }
 
     fun toggleTransactionSettled(transactionId: String, isSettled: Boolean) {
-        val settledDate = if (isSettled) LocalDate.now().toString() else ""
-        // Optimistic update
-        optimisticallyUpdateTransaction(transactionId) { old ->
-            old.copy(isSettled = isSettled, settledDate = settledDate)
+        setTransactionsSettled(listOf(transactionId), isSettled)
+    }
+
+    fun setTransactionsSettled(transactionIds: List<String>, isSettled: Boolean) {
+        launchLedgerWrite("Could not update the payment status.") {
+            repository.setTransactionsSettled(transactionIds, isSettled, LocalDate.now().toString())
         }
+    }
+
+    private fun launchLedgerWrite(errorMessage: String, write: suspend () -> Unit) {
         viewModelScope.launch {
-            repository.toggleTransactionSettled(
-                transactionId = transactionId,
-                isSettled = isSettled,
-                settledDate = settledDate
-            )
+            try {
+                write()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("MainViewModel", errorMessage, e)
+                ledgerErrorMessages.send(errorMessage)
+            }
         }
     }
 
-    /**
-     * Suspend version of toggleTransactionSettled — awaits the Firestore write.
-     * Use this when sequential ordering of writes matters (e.g. payment distribution).
-     */
-    suspend fun toggleTransactionSettledAwait(transactionId: String, isSettled: Boolean) {
-        repository.toggleTransactionSettled(
-            transactionId = transactionId,
-            isSettled = isSettled,
-            settledDate = if (isSettled) LocalDate.now().toString() else ""
-        )
-    }
-
-    /**
-     * Suspend version of addPartialPayment — awaits the Firestore write.
-     * Use this when sequential ordering of writes matters (e.g. payment distribution).
-     */
-    suspend fun addPartialPaymentAwait(transactionId: String, amount: Double) {
-        if (amount <= 0.0) return
-        repository.addPartialPayment(
-            transactionId = transactionId,
-            amount = amount,
-            date = LocalDate.now().toString()
-        )
+    suspend fun applyAccountPayment(customerId: String, accountId: String, amount: Double) {
+        val today = LocalDate.now()
+        val customer = checkNotNull(_customers.value.find { it.id == customerId }) {
+            "This customer is no longer active."
+        }
+        val orderedIds = customer.transactions
+            .filter { it.accountId == accountId && !it.isSettled && it.isVisibleInTransactions(today) }
+            .sortedWith(compareBy<CustomerTransaction> { it.transactionDate }.thenBy { it.id })
+            .map { it.id }
+        repository.applyAccountPayment(customerId, accountId, orderedIds, amount, today.toString())
     }
 
     fun addSplitTransactions(
@@ -1104,7 +1013,7 @@ class MainViewModel(
         viewModelScope.launch {
             val docs = splits.mapNotNull { split ->
                 val amount = split.amount.toDoubleOrNull() ?: return@mapNotNull null
-                if (amount <= 0.0) return@mapNotNull null
+                if (!amount.isFinite() || amount < 0.01) return@mapNotNull null
                 val isPerson = split.accountKind == com.radafiq.data.models.AccountKind.PERSON
                 // Use accountName as fallback id for non-person entries where id may be blank
                 val accountId = when {
@@ -1140,6 +1049,7 @@ class MainViewModel(
         customerName: String,
         transactionName: String,
         transactionDate: String,
+        dueDate: String,
         emiGroupId: String,
         emiIndex: Int,
         emiTotal: Int,
@@ -1150,7 +1060,7 @@ class MainViewModel(
         viewModelScope.launch {
             val docs = splits.mapNotNull { split ->
                 val amount = split.amount.toDoubleOrNull() ?: return@mapNotNull null
-                if (amount <= 0.0) return@mapNotNull null
+                if (!amount.isFinite() || amount < 0.01) return@mapNotNull null
                 val isPerson = split.accountKind == com.radafiq.data.models.AccountKind.PERSON
                 val accountId = when {
                     isPerson -> "person_${split.personName.trim().lowercase().replace(" ", "_")}"
@@ -1175,18 +1085,26 @@ class MainViewModel(
                     "emiIndex"        to emiIndex,
                     "emiTotal"        to emiTotal
                 ).also { data ->
+                    if (dueDate.isNotBlank()) data["dueDate"] = dueDate
                     if (isPerson && split.personName.isNotBlank()) data["personName"] = split.personName.trim()
                 }
             }
             if (docs.isNotEmpty()) {
-                repository.convertEmiInstallmentToSplit(originalTransactionId, docs)
+                try {
+                    repository.convertEmiInstallmentToSplit(originalTransactionId, docs)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("MainViewModel", "Could not split the installment", e)
+                    ledgerErrorMessages.send("Could not split the installment. Review its balance and try again.")
+                }
             }
         }
     }
 
     fun addPayment(accountId: String, accountName: String, accountKind: AccountKind, amount: String, date: String = LocalDate.now().toString()) {
         val parsedAmount = amount.toDoubleOrNull() ?: return
-        if (parsedAmount <= 0.0) return
+        if (!parsedAmount.isFinite() || parsedAmount <= 0.0) return
         val safeDate = runCatching { LocalDate.parse(date) }.getOrDefault(LocalDate.now()).toString()
         viewModelScope.launch {
             repository.addPayment(
@@ -1234,7 +1152,7 @@ class MainViewModel(
 
     fun addSavingsDeposit(customerId: String, customerName: String, amount: String, note: String, bankAccountId: String = "", bankAccountName: String = "", date: String = LocalDate.now().toString()) {
         val parsed = amount.toDoubleOrNull() ?: return
-        if (parsed <= 0.0) return
+        if (!parsed.isFinite() || parsed <= 0.0) return
         val tempEntry = com.radafiq.data.models.SavingsEntry(
             id = "optimistic_savings_${System.currentTimeMillis()}",
             customerId = customerId,
@@ -1263,7 +1181,7 @@ class MainViewModel(
 
     fun addSavingsWithdrawal(customerId: String, customerName: String, amount: String, note: String, bankAccountId: String = "", bankAccountName: String = "", date: String = LocalDate.now().toString()) {
         val parsed = amount.toDoubleOrNull() ?: return
-        if (parsed <= 0.0) return
+        if (!parsed.isFinite() || parsed <= 0.0) return
         val tempEntry = com.radafiq.data.models.SavingsEntry(
             id = "optimistic_savings_${System.currentTimeMillis()}",
             customerId = customerId,
