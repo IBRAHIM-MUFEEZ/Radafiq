@@ -217,7 +217,8 @@ data class CustomerTransaction(
     // EMI fields
     val emiGroupId: String = "",
     val emiIndex: Int = 0,
-    val emiTotal: Int = 0
+    val emiTotal: Int = 0,
+    val lastPartialPaymentDate: String = ""
 ) {
     val isEmi: Boolean get() = emiGroupId.isNotBlank()
     val isSplit: Boolean get() = splitGroupId.isNotBlank()

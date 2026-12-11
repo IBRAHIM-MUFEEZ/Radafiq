@@ -44,7 +44,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +54,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.CardSummary
 import com.radafiq.data.models.CustomerSummary
-import com.radafiq.reminders.DueReminderScheduler
+import com.radafiq.data.models.hasLedgerActivity
 import com.radafiq.viewmodel.MainViewModel
 import com.radafiq.viewmodel.PersonSummary
 import kotlin.math.abs
@@ -67,7 +66,8 @@ fun AccountsScreen(
     onOpenAccount: (String) -> Unit = {}
 ) {
     val aggregates by vm.aggregates.collectAsState()
-    val visibleCards = aggregates.visibleCards
+    val cards by vm.cards.collectAsState()
+    val visibleCards = cards.filter(CardSummary::hasLedgerActivity)
     val creditCards = visibleCards.filter { it.accountKind == AccountKind.CREDIT_CARD }
     val bankAccounts = visibleCards.filter { it.accountKind == AccountKind.BANK_ACCOUNT }
     val personCards = aggregates.customerAgg.personSummaries
@@ -756,21 +756,25 @@ fun AccountDetailScreen(
     onBack: () -> Unit,
     onOpenCustomer: (String) -> Unit = {}
 ) {
-    val context = LocalContext.current
-    val dueReminderScheduler = remember(context) { DueReminderScheduler(context) }
     val cards by vm.cards.collectAsState()
     val customers by vm.customers.collectAsState()
     val card = cards.find { it.id == accountId }
 
     if (card == null) {
-        LaunchedEffect(Unit) { onBack() }
-        RadafiqBackground { Box(modifier = Modifier.fillMaxSize()) }
+        RadafiqBackground {
+            Scaffold(
+                topBar = { LedgerBackBar(title = "Account activity", onBack = onBack) }
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding).padding(20.dp)) {
+                    Text("Account activity will appear here when available.")
+                }
+            }
+        }
         return
     }
 
-    val snapshotKey = customers.sumOf { it.snapshotVersion }
     // Customers that have at least one transaction on this account
-    val accountCustomers = remember(snapshotKey, accountId) {
+    val accountCustomers = remember(customers, accountId) {
         customers.mapNotNull { customer ->
             val txns = customer.transactions.filter { it.accountId == accountId && it.isVisibleInTransactions() }
             if (txns.isEmpty()) null

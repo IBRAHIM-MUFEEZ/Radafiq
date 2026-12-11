@@ -109,8 +109,10 @@ export default function SettingsPage() {
 
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) importBackupFromFile(file);
     e.target.value = '';
+    if (file && window.confirm('Restore this backup? Matching ledger records can be overwritten.')) {
+      void importBackupFromFile(file);
+    }
   };
 
   const handleRegisterPasskey = async () => {
@@ -359,22 +361,24 @@ export default function SettingsPage() {
         <div className="two-col">
           <motion.button
             className={`btn ${settings.themeMode === 'LIGHT' ? 'btn-primary' : 'btn-outline'}`}
+            aria-pressed={settings.themeMode === 'LIGHT'}
             style={{ height: 56, fontSize: '0.9375rem', transition: 'all 0.3s ease' }}
             onClick={() => setThemeMode('LIGHT')}
             whileTap={{ scale: 0.97 }}
           >
-            <span style={{ fontSize: '1.2rem', display: 'inline-block' }}>
+            <span aria-hidden="true" style={{ fontSize: '1.2rem', display: 'inline-block' }}>
               ☀️
             </span>
             {' '}Light
           </motion.button>
           <motion.button
             className={`btn ${settings.themeMode === 'DARK' ? 'btn-primary' : 'btn-outline'}`}
+            aria-pressed={settings.themeMode === 'DARK'}
             style={{ height: 56, fontSize: '0.9375rem', transition: 'all 0.3s ease' }}
             onClick={() => setThemeMode('DARK')}
             whileTap={{ scale: 0.97 }}
           >
-            <span style={{ fontSize: '1.2rem', display: 'inline-block' }}>
+            <span aria-hidden="true" style={{ fontSize: '1.2rem', display: 'inline-block' }}>
               🌙
             </span>
             {' '}Dark

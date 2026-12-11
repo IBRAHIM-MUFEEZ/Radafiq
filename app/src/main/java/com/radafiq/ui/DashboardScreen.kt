@@ -30,6 +30,9 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -89,9 +92,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -314,12 +317,13 @@ fun HomeScreen(
     var selectedActivityKindName by rememberSaveable { mutableStateOf("ALL") }
     var isFilterOpen by rememberSaveable { mutableStateOf(false) }
 
-    val activityCards = when (selectedActivityKindName) {
+    val activityKind = selectedActivityKindName.takeIf { name -> availableKinds.any { it.name == name } } ?: "ALL"
+    val activityCards = when (activityKind) {
         "ALL" -> visibleCards
         AccountKind.PERSON.name -> emptyList()
-        else -> visibleCards.filter { it.accountKind.name == selectedActivityKindName }
+        else -> visibleCards.filter { it.accountKind.name == activityKind }
     }
-    val activityPersons = when (selectedActivityKindName) {
+    val activityPersons = when (activityKind) {
         "ALL", AccountKind.PERSON.name -> customerAgg.personSummaries
         else -> emptyList()
     }
@@ -386,9 +390,9 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = when (selectedActivityKindName) {
+                                text = when (activityKind) {
                                     "ALL" -> "All Accounts"
-                                    else -> availableKinds.firstOrNull { it.name == selectedActivityKindName }?.label
+                                    else -> availableKinds.firstOrNull { it.name == activityKind }?.label
                                         ?: "All Accounts"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
@@ -596,7 +600,7 @@ private fun DriveOperationCard(message: String) {
 }
 
 @Composable
-private fun HomeGreetingHeader(profileName: String) {
+private fun rememberDeviceTime(): LocalDateTime {
     val context = LocalContext.current
     var homeTime by remember { mutableStateOf(LocalDateTime.now()) }
     DisposableEffect(context) {
@@ -615,10 +619,16 @@ private fun HomeGreetingHeader(profileName: String) {
         onDispose { context.unregisterReceiver(receiver) }
     }
 
+    return homeTime
+}
+
+@Composable
+private fun HomeGreetingHeader(profileName: String) {
+    val homeTime = rememberDeviceTime()
     val greeting = when (homeTime.hour) {
-        in 0..11 -> "Good morning"
-        in 12..16 -> "Good afternoon"
-        else -> "Good evening"
+        in 0..11 -> "Good Morning"
+        in 12..16 -> "Good Afternoon"
+        else -> "Good Evening"
     }
     val name = profileName.trim()
     val date = homeTime.toLocalDate()
@@ -642,41 +652,40 @@ private fun HomeGreetingHeader(profileName: String) {
 @Composable
 private fun HomeBalanceSheet(totals: CardTotals, accountCount: Int) {
     val colors = MaterialTheme.colorScheme
-    val detailColor = Color(0xFFCBCBCB)
+    val foreground = if (LocalRadafiqDarkTheme.current) Color.White else Color.Black
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
-        color = if (LocalRadafiqDarkTheme.current) Color(0xFF181818) else Color(0xFF151515),
-        contentColor = Color.White,
-        border = BorderStroke(1.dp, if (LocalRadafiqDarkTheme.current) colors.outlineVariant else Color.Transparent)
+        color = colors.background,
+        contentColor = foreground,
+        border = BorderStroke(1.dp, colors.outlineVariant)
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 22.dp, vertical = 21.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("Outstanding balance", style = MaterialTheme.typography.labelLarge, color = detailColor)
+                Text("Outstanding balance", style = MaterialTheme.typography.labelLarge)
                 AnimatedMoney(
                     value = totals.balance,
                     style = MaterialTheme.typography.displaySmall.copy(
                         fontSize = 43.sp, lineHeight = 48.sp, letterSpacing = (-2).sp
                     ),
-                    color = Color.White,
+                    color = foreground,
                     maxLines = 2,
                     animateChanges = true
                 )
                 Text(
                     if (accountCount == 1) "1 active account" else "$accountCount active accounts",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = detailColor
+                    style = MaterialTheme.typography.labelMedium
                 )
             }
-            HorizontalDivider(color = Color(0xFF565656))
+            HorizontalDivider(color = colors.outlineVariant)
             ResponsiveTwoPane(
                 breakpoint = 270.dp,
                 spacing = 16.dp,
-                first = { BalanceSheetAmount("Total used", totals.used, detailColor, it) },
-                second = { BalanceSheetAmount("Total paid", totals.paid, detailColor, it) }
+                first = { BalanceSheetAmount("Total used", totals.used, foreground, it) },
+                second = { BalanceSheetAmount("Total paid", totals.paid, foreground, it) }
             )
         }
     }
@@ -928,14 +937,18 @@ private data class EmiGroupRow(
     val accountName: String,           // joined account names if split
     val emiIndex: Int,
     val emiTotal: Int,
-    val amount: Double,                // combined amount across all split parts
+    val amount: Double,
+    val paidAmount: Double,
     val transactionDate: String,
     val dueDate: String,
     val isSettled: Boolean,            // true only if ALL parts settled
     val isPast: Boolean,
     val isCurrent: Boolean,
-    val isSplitInstallment: Boolean    // true if this installment was split
-)
+    val isSplitInstallment: Boolean
+) {
+    val remaining: Double get() = (amount - paidAmount).coerceAtLeast(0.0)
+    val installmentNumber: Int get() = emiIndex + 1
+}
 
 @Composable
 fun EmiScheduleScreen(
@@ -943,7 +956,7 @@ fun EmiScheduleScreen(
     vm: MainViewModel = viewModel()
 ) {
     val customers by vm.customers.collectAsState()
-    val today = remember { LocalDate.now() }
+    val today = rememberDeviceTime().toLocalDate()
 
     // Collect every EMI instalment across all customers, only from groups
     // Collect every EMI instalment across all customers, grouped by plan.
@@ -954,11 +967,7 @@ fun EmiScheduleScreen(
         customers.forEach { customer ->
             val emiGroups = customer.transactions
                 .filter { it.isEmi }
-                .groupBy { t ->
-                    t.emiGroupId.ifBlank {
-                        t.name.substringBefore(" — EMI").trim() + "_" + customer.name
-                    }
-                }
+                .groupBy { "${customer.id}:${it.emiGroupId}" }
 
             emiGroups.forEach { (groupKey, instalments) ->
                 // Group by emiIndex — split installments share the same emiIndex
@@ -970,9 +979,8 @@ fun EmiScheduleScreen(
                     // fall back to transactionDate for legacy records without a dueDate.
                     val dueDateStr = first.dueDate.ifBlank { first.transactionDate }
                     val dueLocalDate = runCatching { LocalDate.parse(dueDateStr) }.getOrNull()
-                    val isPast = dueLocalDate == null || !dueLocalDate.isAfter(today)
-                    val isCurrent = dueLocalDate != null &&
-                        dueLocalDate.year == today.year && dueLocalDate.monthValue == today.monthValue
+                    val isPast = dueLocalDate?.isBefore(today) == true
+                    val isCurrent = dueLocalDate == today
                     val planName = first.name.substringBefore(" — EMI").trim()
                     val combinedAmount = parts.sumOf { it.amount }
                     val allSettled = parts.all { it.isSettled }
@@ -992,8 +1000,11 @@ fun EmiScheduleScreen(
                             emiIndex = emiIndex,
                             emiTotal = first.emiTotal,
                             amount = combinedAmount,
+                            paidAmount = parts.sumOf { part ->
+                                if (part.isSettled) part.amount else part.partialPaidAmount.coerceIn(0.0, part.amount)
+                            },
                             transactionDate = first.transactionDate,
-                            dueDate = first.dueDate,
+                            dueDate = dueDateStr,
                             isSettled = allSettled,
                             isPast = isPast,
                             isCurrent = isCurrent,
@@ -1021,16 +1032,9 @@ fun EmiScheduleScreen(
             .map { (groupId, rows) -> groupId to rows }
     }
 
-    val emiSnapshotKey = customers.sumOf { it.snapshotVersion }
-    val totalUpcoming = remember(emiSnapshotKey) {
-        allRows.filter { !it.isPast && !it.isSettled }.sumOf { it.amount }
-    }
-    val totalPaid = remember(emiSnapshotKey) {
-        allRows.filter { it.isSettled }.sumOf { it.amount }
-    }
-    val totalPending = remember(emiSnapshotKey) {
-        allRows.filter { it.isPast && !it.isSettled }.sumOf { it.amount }
-    }
+    val totalUpcoming = allRows.filterNot { it.isPast }.sumOf { it.remaining }
+    val totalPaid = allRows.sumOf { it.paidAmount }
+    val totalPending = allRows.filter { it.isPast }.sumOf { it.remaining }
 
     LazyColumn(
         modifier = modifier
@@ -1060,9 +1064,9 @@ fun EmiScheduleScreen(
         item {
             val colors = MaterialTheme.colorScheme
             val nextDue = allRows.asSequence()
-                .filter { !it.isPast && !it.isSettled }
+                .filter { !it.isPast && it.remaining > 0.0 }
                 .map { it.dueDate }
-                .filter { it.isNotBlank() }
+                .filter { date -> runCatching { LocalDate.parse(date) }.isSuccess }
                 .minOrNull()
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -1113,11 +1117,11 @@ fun EmiScheduleScreen(
             val first = rows.first()
             val groupTotal = rows.sumOf { it.amount }
             // Settled = any installment marked as settled (regardless of past/future)
-            val groupPaid = rows.filter { it.isSettled }.sumOf { it.amount }
+            val groupPaid = rows.sumOf { it.paidAmount }
             // Pending = past and NOT settled (overdue)
-            val groupPending = rows.filter { it.isPast && !it.isSettled }.sumOf { it.amount }
+            val groupPending = rows.filter { it.isPast }.sumOf { it.remaining }
             // Upcoming = future and NOT settled
-            val groupUpcoming = rows.filter { !it.isPast && !it.isSettled }.sumOf { it.amount }
+            val groupUpcoming = rows.filterNot { it.isPast }.sumOf { it.remaining }
 
             item(key = first.groupId.ifBlank { "emi_plan_$index" }) {
                 EmiAmortizationCard(
@@ -1131,7 +1135,7 @@ fun EmiScheduleScreen(
                     groupUpcoming = groupUpcoming,
                     today = today,
                     vm = vm,
-                    onDeleteGroup = { rows.flatMap { it.transactionIds }.forEach { vm.deleteTransaction(it) } }
+                    onDeleteGroup = { vm.deleteTransactions(rows.flatMap { it.transactionIds }) }
                 )
             }
         }
@@ -1160,16 +1164,7 @@ private fun EmiAmortizationCard(
     val totalCount = rows.size
     val progress = if (totalCount > 0) settledCount.toFloat() / totalCount.toFloat() else 0f
     val allSettled = totalCount > 0 && settledCount == totalCount
-    val cardAlpha by animateFloatAsState(
-        targetValue = if (allSettled) 0.45f else 1f,
-        animationSpec = tween(durationMillis = 400),
-        label = "emiCardAlpha"
-    )
-
-    FlowCard(
-        accentColor = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.graphicsLayer { alpha = cardAlpha }
-    ) {
+    FlowCard(accentColor = MaterialTheme.colorScheme.primary) {
         // Header
         androidx.compose.foundation.layout.Column(
             modifier = Modifier
@@ -1300,29 +1295,29 @@ private fun EmiAmortizationCard(
             enter = fadeIn(tween(250)),
             exit = fadeOut(tween(150))
         ) {
-            Column(
-                modifier = Modifier.animateContentSize()
-            ) {
+            Column(modifier = Modifier.animateContentSize()) {
                 Spacer(modifier = Modifier.height(12.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                 Spacer(modifier = Modifier.height(8.dp))
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val tableWidth = maxOf(maxWidth, (420 * LocalDensity.current.fontScale.coerceAtLeast(1f)).dp)
+                    Column(Modifier.horizontalScroll(rememberScrollState()).width(tableWidth)) {
+                        EmiTableHeader()
 
-                // Table header
-                EmiTableHeader()
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-                )
-
-                // Instalment rows
-                rows.forEachIndexed { idx, row ->
-                    EmiTableRow(row = row, today = today, vm = vm)
-                    if (idx != rows.lastIndex) {
                         HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 2.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.12f)
+                            modifier = Modifier.padding(vertical = 4.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
                         )
+
+                        rows.forEachIndexed { idx, row ->
+                            EmiTableRow(row = row, today = today, vm = vm)
+                            if (idx != rows.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 2.dp),
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.12f)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1416,7 +1411,7 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
     }
     val statusLabel = when {
         row.isSettled -> "Paid"
-        row.isCurrent -> "Due"
+        row.isCurrent -> "Due today"
         row.isPast -> "Overdue"
         else -> "Upcoming"
     }
@@ -1436,7 +1431,7 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "${row.emiIndex + 1}",
+            text = "${row.installmentNumber}",
             style = MaterialTheme.typography.bodySmall,
             fontWeight = if (row.isCurrent) FontWeight.Bold else FontWeight.Normal,
             color = statusColor,
@@ -1489,8 +1484,7 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1.2f),
-            textAlign = androidx.compose.ui.text.style.TextAlign.End,
-            maxLines = 1
+            textAlign = androidx.compose.ui.text.style.TextAlign.End
         )
         // Status badge — tappable to toggle settled for ALL parts of this installment
         Box(
@@ -1511,10 +1505,10 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
                         val markPaid = !row.isSettled
                         confirmation.request(
                             if (markPaid) "Mark installment as paid?" else "Mark installment as unpaid?",
-                            "This updates all entries for installment ${row.emiIndex} of ${row.planName}.",
+                            "This updates all entries for installment ${row.installmentNumber} of ${row.planName}.",
                             if (markPaid) "Mark paid" else "Mark unpaid"
                         ) {
-                            row.transactionIds.forEach { id -> vm.toggleTransactionSettled(id, markPaid) }
+                            vm.setTransactionsSettled(row.transactionIds, markPaid)
                         }
                     }
                     .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1529,7 +1523,7 @@ private fun EmiTableRow(row: EmiGroupRow, today: LocalDate, vm: MainViewModel) {
             onDateSelected = { iso ->
                 confirmation.request(
                     "Change installment due date?",
-                    "Installment ${row.emiIndex} of ${row.planName} will be due on ${formatDisplayDate(iso)}.",
+                    "Installment ${row.installmentNumber} of ${row.planName} will be due on ${formatDisplayDate(iso)}.",
                     "Change due date"
                 ) {
                     vm.updateEmiDueDate(row.transactionIds, iso)

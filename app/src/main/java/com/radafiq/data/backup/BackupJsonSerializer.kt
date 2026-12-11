@@ -1,11 +1,33 @@
 package com.radafiq.data.backup
 
+import com.google.firebase.Timestamp
 import com.radafiq.data.models.BackupRecord
+import com.radafiq.data.models.BackupTransactionHistory
 import com.radafiq.data.models.FirestoreBackupPayload
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import org.json.JSONArray
 import org.json.JSONObject
 
 object BackupJsonSerializer {
+    internal const val MAX_BACKUP_BYTES = 50 * 1024 * 1024
+    private const val SCHEMA_VERSION = 1
+    private const val TIMESTAMP_KEY = "__radafiq_timestamp"
+
+    internal fun readBackup(stream: InputStream): String = stream.use { input ->
+        val result = ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0
+        while (true) {
+            val bytesRead = input.read(buffer)
+            if (bytesRead < 0) break
+            total += bytesRead
+            require(total <= MAX_BACKUP_BYTES) { "Backup file is too large (max 50 MB)." }
+            result.write(buffer, 0, bytesRead)
+        }
+        result.toString(Charsets.UTF_8.name())
+    }
+
     fun toJson(payload: FirestoreBackupPayload): String {
         return JSONObject().apply {
             put("version", payload.version)
@@ -17,25 +39,57 @@ object BackupJsonSerializer {
             put("transactions", recordsToJson(payload.transactions))
             put("payments", recordsToJson(payload.payments))
             put("savings", recordsToJson(payload.savings))
+            if (payload.transactionHistory.isNotEmpty()) {
+                put("transactionHistory", JSONArray().apply {
+                    payload.transactionHistory.forEach { history ->
+                        put(JSONObject().apply {
+                            put("transactionId", history.transactionId)
+                            put("settlements", recordsToJson(history.settlements))
+                            put("transfers", recordsToJson(history.transfers))
+                        })
+                    }
+                })
+            }
         }.toString()
     }
 
     fun fromJson(json: String): FirestoreBackupPayload {
-        // Guard against maliciously large backup files (max 50MB)
-        if (json.length > 50 * 1024 * 1024) {
-            error("Backup file is too large to restore safely.")
-        }
+        require(json.length <= MAX_BACKUP_BYTES) { "Backup file is too large (max 50 MB)." }
         val root = JSONObject(json)
+        require(root.opt("version") == SCHEMA_VERSION) { "This is not a supported Radafiq backup." }
+        require(listOf("customers", "accounts", "transactions", "payments", "savings").all {
+            root.opt(it) is JSONArray
+        }) { "The backup is missing ledger records." }
+        require(listOf("profile", "settings").all { !root.has(it) || root.opt(it) is JSONObject }) {
+            "The backup contains invalid profile or settings data."
+        }
+        val transactions = jsonToRecords(root.getJSONArray("transactions"))
+        val transactionIds = transactions.mapTo(hashSetOf()) { it.id }
+        val historyIds = hashSetOf<String>()
+        val history = if (root.has("transactionHistory")) {
+            val entries = root.getJSONArray("transactionHistory")
+            List(entries.length()) { index ->
+                val entry = entries.getJSONObject(index)
+                val id = entry.getString("transactionId")
+                require(id in transactionIds && historyIds.add(id)) { "The backup contains invalid transaction history." }
+                BackupTransactionHistory(
+                    transactionId = id,
+                    settlements = jsonToRecords(entry.getJSONArray("settlements")),
+                    transfers = jsonToRecords(entry.getJSONArray("transfers"))
+                )
+            }
+        } else emptyList()
         return FirestoreBackupPayload(
-            version = root.optInt("version", 1),
+            version = SCHEMA_VERSION,
             exportedAt = root.optString("exportedAt"),
             profile = jsonToMap(root.optJSONObject("profile")),
             settings = jsonToMap(root.optJSONObject("settings")),
             customers = jsonToRecords(root.optJSONArray("customers")),
             accounts = jsonToRecords(root.optJSONArray("accounts")),
-            transactions = jsonToRecords(root.optJSONArray("transactions")),
+            transactions = transactions,
             payments = jsonToRecords(root.optJSONArray("payments")),
-            savings = jsonToRecords(root.optJSONArray("savings"))
+            savings = jsonToRecords(root.optJSONArray("savings")),
+            transactionHistory = history
         )
     }
 
@@ -54,16 +108,14 @@ object BackupJsonSerializer {
 
     private fun jsonToRecords(array: JSONArray?): List<BackupRecord> {
         if (array == null) return emptyList()
-        return buildList {
-            for (index in 0 until array.length()) {
-                val item = array.getJSONObject(index)
-                add(
-                    BackupRecord(
-                        id = item.optString("id"),
-                        fields = jsonToMap(item.optJSONObject("fields"))
-                    )
-                )
-            }
+        val ids = hashSetOf<String>()
+        return List(array.length()) { index ->
+            val record = array.getJSONObject(index)
+            val id = record.opt("id") as? String ?: ""
+            require(id.isNotBlank() && '/' !in id && id != "." && id != ".." &&
+                id.toByteArray(Charsets.UTF_8).size <= 1_500 && ids.add(id)
+            ) { "The backup contains a missing, invalid, or repeated record ID." }
+            BackupRecord(id = id, fields = jsonToMap(record.getJSONObject("fields")))
         }
     }
 
@@ -89,6 +141,7 @@ object BackupJsonSerializer {
     private fun anyToJsonValue(value: Any?): Any? {
         return when (value) {
             null -> JSONObject.NULL
+            is Timestamp -> JSONObject().put(TIMESTAMP_KEY, JSONArray().put(value.seconds).put(value.nanoseconds))
             is Map<*, *> -> mapToJson(value.entries.associate { it.key.toString() to it.value })
             is Iterable<*> -> JSONArray().apply {
                 value.forEach { put(anyToJsonValue(it)) }
@@ -100,7 +153,12 @@ object BackupJsonSerializer {
     private fun jsonToAnyValue(value: Any?): Any? {
         return when (value) {
             JSONObject.NULL -> null
-            is JSONObject -> jsonToMap(value)
+            is Int -> value.toLong()
+            is JSONObject -> {
+                val timestamp = if (value.length() == 1) value.optJSONArray(TIMESTAMP_KEY) else null
+                if (timestamp?.length() == 2) Timestamp(timestamp.getLong(0), timestamp.getInt(1))
+                else jsonToMap(value)
+            }
             is JSONArray -> buildList {
                 for (index in 0 until value.length()) {
                     add(jsonToAnyValue(value.get(index)))
