@@ -1,6 +1,9 @@
 package com.radafiq.ui
 
+import android.content.ClipData
+import android.content.Intent
 import android.graphics.Typeface
+import android.net.Uri
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.SegmentedButton
@@ -25,6 +28,8 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -117,6 +122,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.radafiq.data.backup.StatementGenerator
+import com.radafiq.data.backup.StatementFormat
 import com.radafiq.data.backup.StatementStyle
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.AccountOption
@@ -5081,14 +5087,27 @@ internal fun currentStatementStyle(): StatementStyle {
     )
 }
 
+internal fun statementShareIntent(format: StatementFormat, pages: List<Uri>): Intent {
+    require(pages.isNotEmpty())
+    return Intent(if (pages.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+        type = format.mimeType
+        if (pages.size == 1) putExtra(Intent.EXTRA_STREAM, pages.first())
+        else putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(pages))
+        clipData = ClipData("Radafiq statement", arrayOf(format.mimeType), ClipData.Item(pages.first())).apply {
+            pages.drop(1).forEach { addItem(ClipData.Item(it)) }
+        }
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ShareStatementDialog(
     customer: CustomerSummary,
     onDismiss: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val scope = rememberCoroutineScope()
-    var isGenerating by remember { mutableStateOf(false) }
+    var exportingFormat by remember { mutableStateOf<StatementFormat?>(null) }
     var errorMessage by remember { mutableStateOf("") }
     var includeSettled by remember { mutableStateOf(true) }
     var includeEmiDetails by remember { mutableStateOf(true) }
@@ -5106,8 +5125,9 @@ private fun ShareStatementDialog(
         profileRepository.observeCurrentUserProfile()
     }
 
-    LaunchedEffect(isGenerating) {
-        if (isGenerating) {
+    val format = exportingFormat
+    LaunchedEffect(format) {
+        if (format != null) {
             try {
                 val generator = StatementGenerator(context, statementStyle)
                 // Load settlement history
@@ -5122,8 +5142,9 @@ private fun ShareStatementDialog(
                         emptyList()
                     }
                 } else emptyList()
-                val statementUri = generator.generateStatement(
+                val pages = generator.generateStatement(
                     customer, userName,
+                    format = format,
                     includeSettled = includeSettled,
                     includeEmiDetails = includeEmiDetails,
                     includeSettlementHistory = includeSettlementHistory,
@@ -5132,31 +5153,20 @@ private fun ShareStatementDialog(
                     savingsEntries = customer.savingsEntries
                 ).getOrThrow()
 
-                // Share the PDF
-                val shareIntent = android.content.Intent().apply {
-                    action = android.content.Intent.ACTION_SEND
-                    putExtra(android.content.Intent.EXTRA_STREAM, statementUri)
-                    type = "application/pdf"
-                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
                 context.startActivity(
-                    android.content.Intent.createChooser(
-                        shareIntent,
-                        "Share Statement"
-                    )
+                    Intent.createChooser(statementShareIntent(format, pages), "Share Statement")
                 )
-                isGenerating = false
                 onDismiss()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                isGenerating = false
+                exportingFormat = null
                 errorMessage = "Failed to generate statement: ${e.localizedMessage ?: "Unknown error"}"
             }
         }
     }
 
-    if (isGenerating) {
+    if (format != null) {
         AlertDialog(
             onDismissRequest = {},
             title = { Text("Generating Statement") },
@@ -5169,7 +5179,7 @@ private fun ShareStatementDialog(
                         modifier = Modifier.padding(16.dp)
                     )
                     Text(
-                        "Creating PDF statement...",
+                        if (format == StatementFormat.PDF) "Creating PDF statement…" else "Creating HD statement images…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -5200,7 +5210,7 @@ private fun ShareStatementDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        "This PDF can include private customer and financial details. Confirm before sharing it outside Radafiq.",
+                        "This statement can include private customer and financial details. Confirm before sharing it outside Radafiq.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -5389,12 +5399,13 @@ private fun ShareStatementDialog(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        isGenerating = true
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+                    TextButton(onClick = { exportingFormat = StatementFormat.PDF }) {
+                        Text("Share PDF")
                     }
-                ) {
-                    Text("Generate & Share")
+                    Button(onClick = { exportingFormat = StatementFormat.PNG }) {
+                        Text("Share as image")
+                    }
                 }
             },
             dismissButton = {
