@@ -83,6 +83,7 @@ import com.radafiq.ui.DashboardScreen
 import com.radafiq.ui.ProfileSetupScreen
 import com.radafiq.ui.SecuritySetupScreen
 import com.radafiq.ui.SettingsScreen
+import com.radafiq.ui.ActivityLogScreen
 import com.radafiq.ui.ShimmerLoadingScreen
 import com.radafiq.viewmodel.MainViewModel
 import com.radafiq.data.ConnectivityMonitor
@@ -821,6 +822,7 @@ class MainActivity : FragmentActivity() {
                                 onBiometricEnabledChanged = ::changeBiometricUnlock,
                                 onEditProfile = { navController.navigate("profile") },
                                 onOpenSecuritySetup = { navController.navigate("securitySetup") },
+                                onOpenActivityLog = { navController.navigate("activityLog") },
                                 onBackupToDrive = {
                                     backupStatusMessage = "Choose where to save your backup."
                                     externalDocumentFlowInProgress = true
@@ -900,6 +902,7 @@ class MainActivity : FragmentActivity() {
                         ) {
                             AddPaymentScreen(
                                 selectedAccountIds = settingsState.selectedAccountIds,
+                                vm = mainViewModel,
                                 onNavigateBack = { navController.popBackStack() },
                             )
                         }
@@ -1022,6 +1025,10 @@ class MainActivity : FragmentActivity() {
                             }
                         }
 
+                        composable("activityLog") {
+                            ActivityLogScreen(vm = mainViewModel, onBack = { navController.popBackStack() })
+                        }
+
                         composable(
                             "settings",
                             enterTransition = { fadeIn(tween(300)) },
@@ -1044,6 +1051,7 @@ class MainActivity : FragmentActivity() {
                                 onBiometricEnabledChanged = ::changeBiometricUnlock,
                                 onEditProfile = { navController.navigate("profile") },
                                 onOpenSecuritySetup = { navController.navigate("securitySetup") },
+                                onOpenActivityLog = { navController.navigate("activityLog") },
                                 onBackupToDrive = {
                                     backupStatusMessage = "Choose where to save your backup."
                                     externalDocumentFlowInProgress = true

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Password
 import androidx.compose.material.icons.outlined.Upload
@@ -81,6 +82,7 @@ fun SettingsContent(
     onBiometricEnabledChanged: (Boolean) -> Unit,
     onEditProfile: () -> Unit,
     onOpenSecuritySetup: () -> Unit,
+    onOpenActivityLog: () -> Unit,
     onBackupToDrive: () -> Unit,
     onRestoreFromDrive: () -> Unit,
     onDriveBackup: () -> Unit,
@@ -110,6 +112,16 @@ fun SettingsContent(
             }
 
             item { SettingsProfile(profile, enabled = !busy, onClick = onEditProfile) }
+
+            item {
+                SettingsAction(
+                    title = "Activity log",
+                    icon = Icons.Outlined.History,
+                    subtitle = "View customer and transaction changes.",
+                    enabled = !busy,
+                    onClick = onOpenActivityLog
+                )
+            }
 
             item {
                 SettingsSection("Security") {
@@ -426,6 +438,7 @@ fun SettingsScreen(
     onBiometricEnabledChanged: (Boolean) -> Unit,
     onEditProfile: () -> Unit,
     onOpenSecuritySetup: () -> Unit,
+    onOpenActivityLog: () -> Unit,
     onBackupToDrive: () -> Unit,
     onRestoreFromDrive: () -> Unit,
     onDriveBackup: () -> Unit,
@@ -458,6 +471,7 @@ fun SettingsScreen(
                 onBiometricEnabledChanged = onBiometricEnabledChanged,
                 onEditProfile = onEditProfile,
                 onOpenSecuritySetup = onOpenSecuritySetup,
+                onOpenActivityLog = onOpenActivityLog,
                 onBackupToDrive = onBackupToDrive,
                 onRestoreFromDrive = onRestoreFromDrive,
                 onDriveBackup = onDriveBackup,

@@ -68,6 +68,8 @@ import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.SavingsType
 import com.radafiq.data.models.IndianAccountCatalog
+import com.radafiq.data.models.AccountKind
+import com.radafiq.data.models.AccountOption
 import com.radafiq.viewmodel.MainViewModel
 
 // ── Full-screen savings detail for a customer ─────────────────────────────────
@@ -154,11 +156,13 @@ fun CustomerSavingsScreen(
     }
 
     if (showDepositDialog) {
+        val accountUsage by vm.accountUsage.collectAsState()
         SavingsEntryDialog(
             title = "Deposit",
             confirmLabel = "Deposit",
             confirmColor = MaterialTheme.colorScheme.primary,
             showBankAccountSelector = true,
+            accountUsage = accountUsage,
             onDismiss = { showDepositDialog = false },
             onConfirm = { amount, note, date, bankAccountId, bankAccountName ->
                 vm.addSavingsDeposit(customer.id, customer.name, amount, note, bankAccountId, bankAccountName, date)
@@ -511,6 +515,7 @@ private fun SavingsEntryDialog(
     confirmColor: Color,
     maxAmount: Double? = null,
     showBankAccountSelector: Boolean = false,
+    accountUsage: Map<String, Int> = emptyMap(),
     withdrawableAccounts: List<BankBreakdown>? = null,
     onDismiss: () -> Unit,
     onConfirm: (amount: String, note: String, date: String, bankAccountId: String, bankAccountName: String) -> Unit
@@ -521,10 +526,10 @@ private fun SavingsEntryDialog(
     var showDatePicker by remember { mutableStateOf(false) }
 
     // Bank account selector state (deposit)
-    val allBankAccounts = remember { IndianAccountCatalog.bankAccounts }
-    var selectedBankId   by remember { mutableStateOf(allBankAccounts.firstOrNull()?.id ?: "") }
-    var selectedBankName by remember { mutableStateOf(allBankAccounts.firstOrNull()?.name ?: "") }
-    var bankDropdownExpanded by remember { mutableStateOf(false) }
+    val bankAccounts = remember {
+        IndianAccountCatalog.bankAccounts + AccountOption("", "No specific account", AccountKind.BANK_ACCOUNT)
+    }
+    var selectedBank by remember { mutableStateOf(bankAccounts.first()) }
 
     // Withdrawal account selector state — keyed on withdrawableAccounts so it
     // re-initialises when the available accounts change (real-time balance updates)
@@ -658,50 +663,14 @@ private fun SavingsEntryDialog(
                     )
                 }
 
-                if (!isWithdrawal && showBankAccountSelector && allBankAccounts.isNotEmpty()) {
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        OutlinedTextField(
-                            value = selectedBankName.ifBlank { "— No specific account —" },
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("Bank Account (where savings are held)") },
-                            trailingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.KeyboardArrowDown,
-                                    contentDescription = "Select bank account"
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .clickable { bankDropdownExpanded = true }
-                        )
-                        DropdownMenu(
-                            expanded = bankDropdownExpanded,
-                            onDismissRequest = { bankDropdownExpanded = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("— No specific account —") },
-                                onClick = {
-                                    selectedBankId = ""
-                                    selectedBankName = ""
-                                    bankDropdownExpanded = false
-                                }
-                            )
-                            allBankAccounts.forEach { acct ->
-                                DropdownMenuItem(
-                                    text = { Text(acct.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    onClick = {
-                                        selectedBankId = acct.id
-                                        selectedBankName = acct.name
-                                        bankDropdownExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
+                if (!isWithdrawal && showBankAccountSelector) {
+                    AccountOptionDropdown(
+                        label = "Bank Account (where savings are held)",
+                        selectedOption = selectedBank,
+                        options = bankAccounts,
+                        onOptionSelected = { selectedBank = it },
+                        accountUsage = accountUsage
+                    )
                 }
                 OutlinedTextField(
                     value = note,
@@ -725,7 +694,7 @@ private fun SavingsEntryDialog(
                                 onConfirm(amount, note, date, account.id, account.name.takeIf { account.id.isNotBlank() }.orEmpty())
                             }
                         } else {
-                            onConfirm(amount, note, date, selectedBankId, selectedBankName)
+                            onConfirm(amount, note, date, selectedBank.id, selectedBank.name.takeIf { selectedBank.id.isNotBlank() }.orEmpty())
                         }
                     }
                 },

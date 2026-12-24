@@ -1,5 +1,6 @@
 package com.radafiq.data.models
 
+import java.time.Instant
 import java.time.LocalDate
 
 enum class AccountKind(
@@ -218,7 +219,8 @@ data class CustomerTransaction(
     val emiGroupId: String = "",
     val emiIndex: Int = 0,
     val emiTotal: Int = 0,
-    val lastPartialPaymentDate: String = ""
+    val lastPartialPaymentDate: String = "",
+    val createdAt: Instant? = null
 ) {
     val isEmi: Boolean get() = emiGroupId.isNotBlank()
     val isSplit: Boolean get() = splitGroupId.isNotBlank()

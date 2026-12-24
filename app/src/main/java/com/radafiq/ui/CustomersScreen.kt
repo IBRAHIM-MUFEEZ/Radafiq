@@ -1149,6 +1149,7 @@ fun CustomerDetailScreen(
     }
 
     var showAddTransaction by remember { mutableStateOf(false) }
+    var editingCustomerName by rememberSaveable(customerId) { mutableStateOf<String?>(null) }
     var transactionToEdit by remember { mutableStateOf<CustomerTransaction?>(null) }
     // transactionToDelete lives at screen level so the confirmation dialog survives
     // LazyColumn item recomposition (which would destroy dialog state inside items)
@@ -1355,6 +1356,14 @@ fun CustomerDetailScreen(
                             Icon(Icons.Outlined.MoreVert, contentDescription = "Customer options")
                         }
                         DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Edit customer name") },
+                                leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                                onClick = {
+                                    actionsOpen = false
+                                    editingCustomerName = customer.name
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("Savings") },
                                 leadingIcon = { Icon(Icons.Filled.Savings, null) },
@@ -2135,6 +2144,14 @@ fun CustomerDetailScreen(
         }
     }
 
+    editingCustomerName?.let { oldName ->
+        RenameCustomerDialog(
+            oldName = oldName,
+            onDismiss = { editingCustomerName = null },
+            onSave = { vm.renameCustomer(customer.id, oldName, it) }
+        )
+    }
+
     if (showShareDialog) {
         ShareStatementDialog(
             customer = customer,
@@ -2332,6 +2349,51 @@ private fun TransferHistoryDialog(
                 Text("Close")
             }
         }
+    )
+}
+
+@Composable
+private fun RenameCustomerDialog(oldName: String, onDismiss: () -> Unit, onSave: suspend (String) -> Unit) {
+    var name by rememberSaveable(oldName) { mutableStateOf(oldName) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Edit customer name") },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it; error = null },
+                label = { Text("Customer name") },
+                singleLine = true,
+                enabled = !saving,
+                isError = error != null,
+                supportingText = error?.let { message -> { Text(message) } },
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && name.isNotBlank() && name.trim().length <= 120 && name.trim() != oldName,
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        try {
+                            onSave(name.trim())
+                            onDismiss()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            error = "Could not save the name. Check your connection and try again."
+                        } finally {
+                            saving = false
+                        }
+                    }
+                }
+            ) { Text(if (saving) "Saving…" else "Save") }
+        },
+        dismissButton = { TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") } }
     )
 }
 
@@ -3079,7 +3141,7 @@ fun TransactionEditorDialog(
     val hasDraft = transaction == null && draft.customerId == customer.id && !draft.isEmpty
 
     // Frequently-used account IDs — pre-computed in ViewModel off main thread
-    val frequentAccountIds by vm.frequentAccountIds.collectAsState()
+    val accountUsage by vm.accountUsage.collectAsState()
 
     var transactionName by remember(transaction?.id) {
         mutableStateOf(if (hasDraft) draft.transactionName else transaction?.name.orEmpty())
@@ -3308,7 +3370,7 @@ fun TransactionEditorDialog(
                             entry = entry,
                             selectedAccountIds = selectedAccountIds,
                             transactions = customer.transactions,
-                            frequentAccountIds = frequentAccountIds,
+                            accountUsage = accountUsage,
                             onEntryChange = { updated ->
                                 splitEntries = splitEntries.toMutableList().also { it[index] = updated }
                             },
@@ -3373,7 +3435,7 @@ fun TransactionEditorDialog(
                                     options = accountOptions,
                                     onOptionSelected = { selectedAccountId = it.id },
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                                    frequentAccountIds = frequentAccountIds
+                                    accountUsage = accountUsage
                                 )
                             }
                         }
@@ -3421,7 +3483,7 @@ fun TransactionEditorDialog(
                                 entry = entry,
                                 selectedAccountIds = selectedAccountIds,
                                 transactions = customer.transactions,
-                                frequentAccountIds = frequentAccountIds,
+                                accountUsage = accountUsage,
                                 onEntryChange = { updated ->
                                     emiSplitEntries = emiSplitEntries.toMutableList().also { it[index] = updated }
                                 },
@@ -4758,14 +4820,14 @@ private fun SplitEntryRow(
     entry: SplitEntry,
     selectedAccountIds: Set<String>,
     transactions: List<CustomerTransaction> = emptyList(),
-    frequentAccountIds: Set<String> = emptySet(),
+    accountUsage: Map<String, Int> = emptyMap(),
     onEntryChange: (SplitEntry) -> Unit,
     onRemove: (() -> Unit)?
 ) {
     val availableKinds = remember(selectedAccountIds) {
         selectedAccountKinds(selectedAccountIds, null)
     }
-    val accountOptions = remember(entry.accountKind, selectedAccountIds, transactions) {
+    val accountOptions = remember(entry.accountKind, entry.accountId, selectedAccountIds, transactions) {
         selectedAccountOptions(
             entry.accountKind, selectedAccountIds,
             pinnedAccountId = entry.accountId.ifBlank { null },
@@ -4845,7 +4907,7 @@ private fun SplitEntryRow(
                         onEntryChange(entry.copy(accountId = opt.id, accountName = opt.name))
                     },
                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    frequentAccountIds = frequentAccountIds
+                    accountUsage = accountUsage
                 )
             }
         }

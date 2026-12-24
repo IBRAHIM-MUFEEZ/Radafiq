@@ -2,12 +2,16 @@ package com.radafiq.ui
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -74,17 +78,19 @@ fun AccountOptionDropdown(
     options: List<AccountOption>,
     onOptionSelected: (AccountOption) -> Unit,
     modifier: Modifier = Modifier,
-    frequentAccountIds: Set<String> = emptySet()
+    accountUsage: Map<String, Int> = emptyMap()
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var showMore by remember(expanded, selectedOption.accountKind) { mutableStateOf(false) }
 
-    val frequent = remember(options, frequentAccountIds) {
-        options.filter { it.id in frequentAccountIds }
+    val frequent = remember(options, accountUsage) {
+        options.filter { (accountUsage[it.id] ?: 0) > 0 }
+            .sortedByDescending { accountUsage[it.id] }
+            .take(5)
     }
-    val other = remember(options, frequentAccountIds) {
-        options.filter { it.id !in frequentAccountIds }
+    val other = remember(options, frequent) {
+        options.filterNot { it in frequent }
     }
-    val showGrouped = frequent.isNotEmpty()
 
     ExposedDropdownMenuBox(
         expanded = expanded,
@@ -107,7 +113,7 @@ fun AccountOptionDropdown(
             expanded = expanded,
             onDismissRequest = { expanded = false }
         ) {
-            if (showGrouped) {
+            if (frequent.isNotEmpty()) {
                 Text(
                     text = "Frequently Used",
                     style = MaterialTheme.typography.labelSmall,
@@ -115,28 +121,8 @@ fun AccountOptionDropdown(
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
-                frequent.forEach { option ->
-                    DropdownMenuItem(
-                        text = { Text(option.name) },
-                        onClick = {
-                            expanded = false
-                            onOptionSelected(option)
-                        }
-                    )
-                }
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                )
-                Text(
-                    text = "Other Accounts",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
             }
-            (if (showGrouped) other else options).forEach { option ->
+            frequent.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(option.name) },
                     onClick = {
@@ -144,6 +130,30 @@ fun AccountOptionDropdown(
                         onOptionSelected(option)
                     }
                 )
+            }
+            if (other.isNotEmpty()) {
+                if (frequent.isNotEmpty()) HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text(if (showMore) "Show fewer" else "Show more") },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = if (showMore) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = null
+                        )
+                    },
+                    onClick = { showMore = !showMore }
+                )
+                if (showMore) {
+                    other.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(option.name) },
+                            onClick = {
+                                expanded = false
+                                onOptionSelected(option)
+                            }
+                        )
+                    }
+                }
             }
         }
     }
