@@ -25,7 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material3.Button
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -67,9 +66,11 @@ fun ProfileSetupScreen(
     profile: UserProfile?,
     onSave: (displayName: String, businessName: String, email: String, photoUrl: String) -> Unit,
     onSignInWithGoogle: (() -> Unit)? = null,
+    googleAccountEmail: String? = null,
+    canSaveProfile: Boolean = true,
     googleSignInInProgress: Boolean = false,
-    loginRestoreInProgress: Boolean = false,
-    signInErrorMessage: String = ""
+    statusErrorMessage: String = "",
+    profileSaveInProgress: Boolean = false
 ) {
     val confirmation = rememberOperationConfirmation()
     var displayName by remember(profile?.displayName) { mutableStateOf(profile?.displayName.orEmpty()) }
@@ -104,7 +105,7 @@ fun ProfileSetupScreen(
 
             // Google Sign-In card
             if (onSignInWithGoogle != null) {
-                val isSignedIn = !profile?.email.isNullOrBlank()
+                val isSignedIn = !googleAccountEmail.isNullOrBlank()
                 FlowCard(
                     accentColor = if (isSignedIn) MaterialTheme.colorScheme.secondary
                                   else MaterialTheme.colorScheme.primary
@@ -137,7 +138,7 @@ fun ProfileSetupScreen(
                                     color = MaterialTheme.colorScheme.secondary
                                 )
                                 Text(
-                                    text = profile.email,
+                                    text = googleAccountEmail.orEmpty(),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -146,57 +147,41 @@ fun ProfileSetupScreen(
                             }
                         }
                     } else {
-                        // Not signed in — show sign-in prompt
                         Text(
-                            text = if (loginRestoreInProgress) "Restoring your data..." else "Sign in with Google",
+                            text = "Sign in with Google",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = if (loginRestoreInProgress) {
-                                "Fetching your latest backup from Google Drive. This may take a moment."
-                            } else {
-                                "One tap to sign in, connect Google Drive, and restore your latest backup automatically."
-                            },
+                            text = "Connect your Google account to sync your ledger. Drive restore is available in Settings.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        if (loginRestoreInProgress) {
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                            )
-                        } else {
-                            Button(
-                                onClick = {
-                                    confirmation.request(
-                                        "Sign in with Google?",
-                                        "This connects your Google account and may restore an existing Radafiq Drive backup, which can replace matching data.",
-                                        "Sign in"
-                                    ) { onSignInWithGoogle() }
-                                },
-                                enabled = !googleSignInInProgress,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (googleSignInInProgress) "Signing in..." else "Continue with Google")
-                            }
-                            // Show sign-in error beneath the button so the user knows what went wrong
-                            if (signInErrorMessage.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = signInErrorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
+                        Button(
+                            onClick = {
+                                confirmation.request(
+                                    "Sign in with Google?",
+                                    "Switch to the ledger linked to your Google account.",
+                                    "Sign in"
+                                ) { onSignInWithGoogle() }
+                            },
+                            enabled = !googleSignInInProgress && !profileSaveInProgress,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (googleSignInInProgress) "Signing in…" else "Continue with Google")
                         }
                     }
                 }
+            }
+
+            if (statusErrorMessage.isNotBlank()) {
+                Text(
+                    text = statusErrorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
 
             FlowCard(accentColor = MaterialTheme.colorScheme.secondary) {
@@ -257,6 +242,10 @@ fun ProfileSetupScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(modifier = Modifier.height(16.dp))
+                if (!canSaveProfile) {
+                    Text("Sign in with Google to save your profile.", style = MaterialTheme.typography.bodySmall)
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
                 Button(
                     onClick = {
                         confirmation.request(
@@ -266,10 +255,11 @@ fun ProfileSetupScreen(
                         ) { onSave(displayName, businessName, email, photoUrl) }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = displayName.isNotBlank() && businessName.isNotBlank() &&
+                    enabled = canSaveProfile && !profileSaveInProgress && !googleSignInInProgress &&
+                        displayName.isNotBlank() && businessName.isNotBlank() &&
                         (email.isBlank() || android.util.Patterns.EMAIL_ADDRESS.matcher(email).matches())
                 ) {
-                    Text("Save Profile")
+                    Text(if (profileSaveInProgress) "Saving…" else "Save Profile")
                 }
             }
         }

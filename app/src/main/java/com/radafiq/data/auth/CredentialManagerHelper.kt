@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
@@ -39,16 +40,22 @@ object CredentialManagerHelper {
     suspend fun signIn(context: Context): Result<SignInResult> = runCatching {
         val credentialManager = CredentialManager.create(context)
 
-        val googleIdOption = GetGoogleIdOption.Builder()
-            .setServerClientId(WEB_CLIENT_ID)
-            .setAutoSelectEnabled(false)
-            .build()
+        fun request(authorizedOnly: Boolean): GetCredentialRequest =
+            GetCredentialRequest.Builder()
+                .addCredentialOption(
+                    GetGoogleIdOption.Builder()
+                        .setServerClientId(WEB_CLIENT_ID)
+                        .setFilterByAuthorizedAccounts(authorizedOnly)
+                        .setAutoSelectEnabled(false)
+                        .build()
+                )
+                .build()
 
-        val request = GetCredentialRequest.Builder()
-            .addCredentialOption(googleIdOption)
-            .build()
-
-        val result = credentialManager.getCredential(context, request)
+        val result = try {
+            credentialManager.getCredential(context, request(authorizedOnly = true))
+        } catch (_: NoCredentialException) {
+            credentialManager.getCredential(context, request(authorizedOnly = false))
+        }
         val credential = GoogleIdTokenCredential.createFrom(result.credential.data)
         val idToken = credential.idToken
 
@@ -82,7 +89,7 @@ object CredentialManagerHelper {
             it.isNotBlank() && !result.hasResolution() && driveScope.scopeUri in result.grantedScopes
         }
 
-    // Automatic backup, sign-in restore, and customer sync can use existing permission.
+    // Automatic backup and customer sync can use existing permission.
     suspend fun fetchDriveToken(context: Context, accountEmail: String? = null): String? {
         val user = FirebaseAuth.getInstance().currentUser ?: return null
         val email = user.email?.takeIf { it.isNotBlank() } ?: return null

@@ -76,7 +76,23 @@ export function loadSecurityStorage(): SecurityStorage {
   try {
     const raw = localStorage.getItem(SECURITY_KEY);
     if (!raw) return emptySecurityStorage();
-    return { ...emptySecurityStorage(), ...JSON.parse(raw) };
+    const data = JSON.parse(raw) as Partial<SecurityStorage> | null;
+    if (!data || typeof data.passcodeHash !== 'string' || !/^[a-f0-9]{64}$/i.test(data.passcodeHash) ||
+        typeof data.passcodeSalt !== 'string' || !/^[a-f0-9]{32}$/i.test(data.passcodeSalt)) {
+      return emptySecurityStorage();
+    }
+    return {
+      passcodeHash: data.passcodeHash,
+      passcodeSalt: data.passcodeSalt,
+      lockEnabled: data.lockEnabled !== false,
+      recoveryQuestion: typeof data.recoveryQuestion === 'string' ? data.recoveryQuestion : '',
+      recoveryAnswerHash: typeof data.recoveryAnswerHash === 'string' && /^[a-f0-9]{64}$/i.test(data.recoveryAnswerHash)
+        ? data.recoveryAnswerHash : '',
+      ownerUid: typeof data.ownerUid === 'string' ? data.ownerUid : '',
+      failedAttempts: typeof data.failedAttempts === 'number' && Number.isSafeInteger(data.failedAttempts) && data.failedAttempts >= 0
+        ? data.failedAttempts : 0,
+      lockoutUntil: typeof data.lockoutUntil === 'number' && Number.isFinite(data.lockoutUntil) ? data.lockoutUntil : 0,
+    };
   } catch {
     return emptySecurityStorage();
   }

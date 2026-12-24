@@ -226,44 +226,8 @@ class AppSecurityRepository(context: Context) {
         _state.value = _state.value.copy(isUnlocked = false)
     }
 
-    fun exportSettings(): Map<String, Any> {
-        // Passcode and recovery hashes are intentionally not exported. A 6 digit
-        // lock code is easy to brute force offline if a backup file is leaked.
-        return mapOf(
-            KEY_LOCK_ENABLED to false,
-            KEY_BIOMETRIC_ENABLED to false
-        )
-    }
-
-    fun restoreSettings(data: Map<String, Any?>) {
-        // Backups intentionally exclude passcode/recovery hashes (see exportSettings).
-        // Only override lock/biometric if the backup includes them; preserve existing
-        // passcode and recovery state so the user isn't forced to re-enroll after restore.
-        val lockEnabled = if (data.containsKey(KEY_LOCK_ENABLED)) {
-            (data[KEY_LOCK_ENABLED] as? Boolean) ?: false
-        } else _state.value.lockEnabled
-        val biometricEnabled = if (data.containsKey(KEY_BIOMETRIC_ENABLED)) {
-            (data[KEY_BIOMETRIC_ENABLED] as? Boolean) ?: false
-        } else _state.value.biometricEnabled
-
-        val currentHash = preferences.getString(KEY_PASSCODE_HASH, null)
-        val hasPasscode = !currentHash.isNullOrBlank()
-
-        preferences.edit().apply {
-            putBoolean(KEY_LOCK_ENABLED, lockEnabled && hasPasscode)
-            putBoolean(KEY_BIOMETRIC_ENABLED, biometricEnabled && hasPasscode)
-            apply()
-        }
-
-        _state.value = AppSecurityState(
-            lockEnabled = lockEnabled && hasPasscode,
-            biometricEnabled = biometricEnabled && hasPasscode,
-            hasPasscode = hasPasscode,
-            hasRecoveryQuestion = _state.value.hasRecoveryQuestion,
-            recoveryQuestion = _state.value.recoveryQuestion,
-            isUnlocked = true
-        )
-    }
+    // Security is set up and authorized on each device.
+    fun exportSettings(): Map<String, Any> = emptyMap()
 
     private fun loadState(prefs: SharedPreferences): AppSecurityState {
         val hasPasscode = !prefs.getString(KEY_PASSCODE_HASH, null).isNullOrBlank()

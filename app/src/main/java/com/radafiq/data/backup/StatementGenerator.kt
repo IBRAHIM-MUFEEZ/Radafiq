@@ -1,13 +1,13 @@
 package com.radafiq.data.backup
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.LinearGradient
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
@@ -17,93 +17,181 @@ import com.radafiq.data.models.CustomerTransaction
 import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.AccountKind
+import com.radafiq.data.models.LedgerActivity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.coroutines.coroutineContext
 
-class StatementGenerator(private val context: Context) {
+internal data class StatementStyle(
+    val background: Int,
+    val surface: Int,
+    val raisedSurface: Int,
+    val text: Int,
+    val mutedText: Int,
+    val outline: Int,
+    val primary: Int,
+    val secondary: Int,
+    val warning: Int,
+    val error: Int,
+    val body: Typeface,
+    val emphasis: Typeface,
+    val headline: Typeface
+)
 
-    // ── Light palette (modern indigo/cyan) ────────────────────────────────────
-    private val LIGHT_BG_PAGE    = 0xFFF5F3FF.toInt()   // light indigo canvas
-    private val LIGHT_BG_RAISED  = 0xFFFFFFFF.toInt()   // white card
-    private val LIGHT_BG_SOFT    = 0xFFEDE9FE.toInt()   // surfaceVariant
-    private val LIGHT_TEXT_PRI   = 0xFF0B0E1A.toInt()   // deep indigo text
-    private val LIGHT_TEXT_MUTED = 0xFF6B7280.toInt()   // muted gray
-    private val LIGHT_OUTLINE    = 0xFFC7D2FE.toInt()   // light indigo outline
+internal enum class StatementFormat(val mimeType: String) {
+    PDF("application/pdf"),
+    PNG("image/png")
+}
 
-    // ── Dark palette (modern indigo/cyan) ─────────────────────────────────────
-    private val DARK_BG_DEEP     = 0xFF11142B.toInt()   // deep indigo
-    private val DARK_BG_SOFT     = 0xFF191D3D.toInt()   // mid indigo
-    private val DARK_BG_RAISED   = 0xFF1E2248.toInt()   // raised indigo
-    private val DARK_TEXT_PRI    = 0xFFEEF2FF.toInt()   // ice white text
-    private val DARK_TEXT_MUTED  = 0xFF8B8FBF.toInt()   // muted indigo
-    private val DARK_OUTLINE     = 0xFF2D3168.toInt()   // dark indigo outline
+internal data class StatementRow(
+    val transactions: List<CustomerTransaction>,
+    val amount: Double,
+    val runningBalance: Double
+)
 
-    // ── Shared brand colors ───────────────────────────────────────────────────
-    private val PRIMARY        = 0xFF6366F1.toInt()   // indigo
-    private val PRIMARY_DEEP   = 0xFF4F46E5.toInt()   // deep indigo
-    private val TEAL           = 0xFF06B6D4.toInt()   // cyan
-    private val GREEN_BRAND    = 0xFF10B981.toInt()   // emerald
-    private val RED_ACCENT     = 0xFFEF4444.toInt()   // red
-    private val GREEN_SETTLED  = 0xFF10B981.toInt()   // settled = emerald
-    private val ORANGE_PENDING = 0xFFF59E0B.toInt()   // amber pending
+private val CustomerTransaction.outstanding: Double
+    get() = if (isSettled) 0.0 else (amount - partialPaidAmount).coerceAtLeast(0.0)
 
-    // ── Active palette — set per generation ──────────────────────────────────
-    private var BG_DEEP      = DARK_BG_DEEP
-    private var BG_SOFT      = DARK_BG_SOFT
-    private var BG_RAISED    = DARK_BG_RAISED
-    private var TEXT_PRIMARY = DARK_TEXT_PRI
-    private var TEXT_MUTED   = DARK_TEXT_MUTED
-    private var OUTLINE      = DARK_OUTLINE
+internal fun statementRows(
+    transactions: List<CustomerTransaction>,
+    includeSettled: Boolean
+): List<StatementRow> {
+    val ordered = transactions.asSequence()
+        .filter { it.isVisibleInTransactions() }
+        .distinctBy { it.id }
+        .sortedWith(compareBy<CustomerTransaction> { it.transactionDate }.thenBy { it.createdAt })
 
-    private fun applyTheme(isDark: Boolean) {
-        if (isDark) {
-            BG_DEEP      = DARK_BG_DEEP
-            BG_SOFT      = DARK_BG_SOFT
-            BG_RAISED    = DARK_BG_RAISED
-            TEXT_PRIMARY = DARK_TEXT_PRI
-            TEXT_MUTED   = DARK_TEXT_MUTED
-            OUTLINE      = DARK_OUTLINE
-        } else {
-            BG_DEEP      = LIGHT_BG_PAGE
-            BG_SOFT      = LIGHT_BG_SOFT
-            BG_RAISED    = LIGHT_BG_RAISED
-            TEXT_PRIMARY = LIGHT_TEXT_PRI
-            TEXT_MUTED   = LIGHT_TEXT_MUTED
-            OUTLINE      = LIGHT_OUTLINE
+    var balance = 0.0
+    return ordered.groupBy { transaction ->
+        if (transaction.isSplit) "split:${transaction.splitGroupId}" else "transaction:${transaction.id}"
+    }.values.filter { includeSettled || it.any { transaction -> !transaction.isSettled } }
+        .map { group ->
+            val outstanding = group.sumOf { it.outstanding }
+            balance += outstanding
+            StatementRow(group, group.sumOf { it.amount }, balance)
         }
-    }
+}
 
-    // ── Font loader — tries bundled Argentum Sans, falls back to system sans ──
-    private fun loadTypeface(bold: Boolean = false): Typeface {
-        val assetName = if (bold) "fonts/ArgentumSans-SemiBold.ttf" else "fonts/ArgentumSans-Regular.ttf"
-        return runCatching {
-            Typeface.createFromAsset(context.assets, assetName)
-        }.getOrElse {
-            Typeface.create(Typeface.SANS_SERIF, if (bold) Typeface.BOLD else Typeface.NORMAL)
+internal class StatementGenerator(
+    private val context: Context,
+    private val statementStyle: StatementStyle
+) {
+    suspend fun generateActivityLog(entries: List<LedgerActivity>, zone: ZoneId): Result<List<Uri>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(entries.isNotEmpty())
+                val width = 595
+                val height = 842
+                val left = 40f
+                val right = width - left
+                val heading = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = statementStyle.headline
+                    textSize = 24f
+                    color = statementStyle.text
+                }
+                val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = statementStyle.emphasis
+                    textSize = 11f
+                    color = statementStyle.text
+                }
+                val detail = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = statementStyle.body
+                    textSize = 10f
+                    color = statementStyle.mutedText
+                }
+                val timestamp = Paint(detail).apply { textAlign = Paint.Align.RIGHT }
+                val surface = Paint().apply { color = statementStyle.surface }
+
+                val document = PdfDocument()
+                val pdf = try {
+                    var pageNumber = 0
+                    var top = 76f
+                    fun newPage(): PdfDocument.Page {
+                        top = 76f
+                        pageNumber++
+                        val page = document.startPage(PdfDocument.PageInfo.Builder(width, height, pageNumber).create())
+                        page.canvas.drawColor(statementStyle.background)
+                        page.canvas.drawText("Activity log", left, 56f, heading)
+                        page.canvas.drawText("Page $pageNumber", right, 812f, timestamp)
+                        return page
+                    }
+
+                    var page = newPage()
+                    try {
+                        for (entry in entries) {
+                            coroutineContext.ensureActive()
+                            val lines = entry.detailLines(::formatMoney).flatMap { text ->
+                                wrapText(text, right - left - 24f, detail)
+                            }
+                            var offset = 0
+                            do {
+                                val remaining = lines.size - offset
+                                // Keep normal entries together. A long edit can continue on another page.
+                                if (top + 23f + 14f * minOf(remaining, 49) > 790f) {
+                                    document.finishPage(page)
+                                    page = newPage()
+                                }
+                                val count = minOf(remaining, ((790f - top - 23f) / 14f).toInt())
+                                val height = 23f + 14f * count
+                                val canvas = page.canvas
+                                val label = entry.action.label + if (offset > 0) " (continued)" else ""
+                                canvas.drawRoundRect(RectF(left, top, right, top + height), 8f, 8f, surface)
+                                canvas.drawText(label, left + 12f, top + 15f, title)
+                                canvas.drawText(entry.formattedTime(zone), right - 12f, top + 15f, timestamp)
+                                repeat(count) { index ->
+                                    canvas.drawText(lines[offset + index], left + 12f, top + 29f + index * 14f, detail)
+                                }
+                                top += height + 6f
+                                offset += count
+                            } while (offset < lines.size)
+                        }
+                    } finally {
+                        document.finishPage(page)
+                    }
+                    writePdf(document, "activity_log_")
+                } finally {
+                    document.close()
+                }
+                sharePdf(pdf)
+            }
         }
-    }
 
     suspend fun generateStatement(
         customer: CustomerSummary,
         generatedByName: String = "Radafiq User",
-        isDark: Boolean = true,
+        format: StatementFormat = StatementFormat.PDF,
         includeSettled: Boolean = true,
         includeEmiDetails: Boolean = true,
         includeSettlementHistory: Boolean = true,
         includeSavingsDetails: Boolean = true,
         settlementHistory: List<CustomerSettlementEntry>? = null,
-        savingsEntries: List<SavingsEntry>? = null
-    ): Result<Uri> {
+        savingsEntries: List<SavingsEntry>? = null,
+        imageViewport: StatementImageViewport? = null
+    ): Result<List<Uri>> {
         return withContext(Dispatchers.IO) {
             runCatching {
-                applyTheme(isDark)
-
-                val regular = loadTypeface(bold = false)
-                val bold    = loadTypeface(bold = true)
-
+                val rows = statementRows(customer.transactions, includeSettled)
+                if (format == StatementFormat.PNG) {
+                    return@runCatching StatementImageRenderer(
+                        context, statementStyle, imageViewport ?: StatementImageViewport.from(context)
+                    ).render(
+                        customer = customer,
+                        rows = rows,
+                        includeSettled = includeSettled,
+                        installments = if (includeEmiDetails) customer.transactions.filter { it.isEmi }.sortedBy { it.transactionDate } else emptyList(),
+                        history = if (includeSettlementHistory) settlementHistory.orEmpty().sortedByDescending { it.timestamp } else emptyList(),
+                        savings = if (includeSavingsDetails) savingsEntries ?: customer.savingsEntries else emptyList()
+                    )
+                }
+                val regular = statementStyle.body
+                val bold = statementStyle.emphasis
+                val safeName = customer.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
+                    .trim('_', '.').take(60).ifBlank { "customer" }
                 val pdfDocument = PdfDocument()
                 val pageWidth  = 595
                 val pageHeight = 842
@@ -114,124 +202,62 @@ class StatementGenerator(private val context: Context) {
                 var page   = pdfDocument.startPage(pageInfo)
                 var canvas = page.canvas
 
-                drawPageBackground(canvas, pageWidth, pageHeight, isDark)
+                canvas.drawColor(statementStyle.background)
+
+                fun nextPage(): Canvas {
+                    drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
+                    pdfDocument.finishPage(page)
+                    pageNumber++
+                    val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
+                    page = pdfDocument.startPage(pageInfo)
+                    canvas = page.canvas
+                    canvas.drawColor(statementStyle.background)
+                    return canvas
+                }
 
                 yPosition = drawHeader(canvas, customer, pageWidth, 32, regular, bold)
                 yPosition += 18
 
-                // Build ordered groups for transactions
-                val allTransactions = customer.transactions
-                    .filter { it.isVisibleInTransactions() }
-                    .sortedWith(compareByDescending<CustomerTransaction> { it.transactionDate }.thenByDescending { it.amount })
-
-                // Group splits together
-                val splitMap = linkedMapOf<String, MutableList<CustomerTransaction>>()
-                val allOrderedGroups = mutableListOf<List<CustomerTransaction>>()
-                allTransactions.forEach { t ->
-                    if (t.splitGroupId.isNotBlank()) {
-                        val list = splitMap.getOrPut(t.splitGroupId) { mutableListOf() }
-                        if (list.isEmpty()) allOrderedGroups.add(list)
-                        list.add(t)
-                    } else {
-                        allOrderedGroups.add(listOf(t))
-                    }
-                }
-
-                val settledGroups = allOrderedGroups.filter { g -> g.all { it.isSettled } }
-                val unsettledGroups = allOrderedGroups.filter { g -> !g.all { it.isSettled } }
-
-                // If including only unsettled, recompute totals from unsettled groups
-                val effectiveGroups = if (includeSettled) allOrderedGroups else unsettledGroups
-                val effectiveTotal = effectiveGroups.sumOf { g -> g.sumOf { it.amount } }
-                val effectivePaid = effectiveGroups.sumOf { g ->
-                    g.sumOf { it.partialPaidAmount } + if (g.all { it.isSettled }) g.sumOf { it.amount } else 0.0
-                }
-                val effectiveBalance = effectiveTotal - effectivePaid
+                val effectiveTotal = rows.sumOf { it.amount }
+                val effectiveBalance = rows.lastOrNull()?.runningBalance ?: 0.0
+                val effectivePaid = effectiveTotal - effectiveBalance
 
                 yPosition = drawSummary(canvas, effectiveTotal, effectivePaid, effectiveBalance, pageWidth, yPosition, regular, bold)
                 yPosition += 18
 
-                yPosition = drawDuesSummary(canvas, effectiveGroups, pageWidth, yPosition, regular, bold)
+                yPosition = drawDuesSummary(canvas, rows.map { it.transactions }, pageWidth, yPosition, regular, bold)
                 yPosition += 18
 
-                fun drawGroupList(groups: List<List<CustomerTransaction>>, y: Int): Int {
-                    var yy = y
-                    for (group in groups) {
-                        if (yy > pageHeight - 110) {
-                            drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                            pdfDocument.finishPage(page)
-                            pageNumber++
-                            val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                            page   = pdfDocument.startPage(newInfo)
-                            canvas = page.canvas
-                            drawPageBackground(canvas, pageWidth, pageHeight, isDark)
-                            yy = 40
+                if (rows.isNotEmpty()) {
+                    val label = if (includeSettled) "All Transactions" else "Unsettled Transactions"
+                    yPosition = drawSectionHeader(canvas, "$label (${rows.size})", pageWidth, yPosition, bold) + 8
+                    for (row in rows) {
+                        if (yPosition > pageHeight - 110) {
+                            nextPage()
+                            yPosition = 40
                         }
-                        yy = if (group.size > 1) {
-                            drawSplitTransactionRow(canvas, group, pageWidth, yy, regular, bold)
+                        yPosition = if (row.transactions.size > 1) {
+                            drawSplitTransactionRow(canvas, row, pageWidth, yPosition, regular, bold)
                         } else {
-                            drawTransactionRow(canvas, group.first(), pageWidth, yy, regular, bold)
+                            drawTransactionRow(canvas, row, pageWidth, yPosition, regular, bold)
                         }
                     }
-                    return yy
-                }
-
-                // If including settled, draw settled transactions section
-                if (includeSettled && settledGroups.isNotEmpty()) {
-                    yPosition = drawSectionHeader(canvas, "Settled Transactions (${settledGroups.size})", pageWidth, yPosition, bold)
-                    yPosition += 8
-                    yPosition = drawGroupList(settledGroups, yPosition)
-                    yPosition += 12
-                }
-
-                // Unsettled transactions — always shown
-                if (unsettledGroups.isNotEmpty()) {
-                    val unsettledLabel = if (includeSettled) "Unsettled" else "All Transactions"
-                    yPosition = drawSectionHeader(canvas, "$unsettledLabel Transactions (${unsettledGroups.size})", pageWidth, yPosition, bold)
-                    yPosition += 8
-                    yPosition = drawGroupList(unsettledGroups, yPosition)
                     yPosition += 12
                 }
 
                 // EMI schedule
                 val emiTransactions = customer.transactions.filter { it.isEmi }
                 if (includeEmiDetails && emiTransactions.isNotEmpty()) {
-                    // Pre-calculate actual EMI schedule height to prevent overflow past footer.
-                    // The layout constants below match those inside drawEmiSchedule:
-                    //   - 34 = 16 (pre-section gap) + 14 (drawSectionHeader return) + 4 (yPos += 4)
-                    //   - 40 = 32 (headerRowH) + 8 (post-group spacing)
-                    //   - 38 = 36 (rowH) + 2 (row advance)
-                    // Footer area (~44px at page bottom) is reserved separately.
-                    val emiGrouped = emiTransactions.groupBy { it.emiGroupId }
-                    val emiScheduleHeight = 34 + emiGrouped.values.sumOf { txns ->
-                        val sorted = txns.sortedBy { it.emiIndex }
-                        40 + sorted.size * 38
-                    }
-                    if (yPosition > pageHeight - emiScheduleHeight - 44) {
-                        drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                        pdfDocument.finishPage(page)
-                        pageNumber++
-                        val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                        page   = pdfDocument.startPage(newInfo)
-                        canvas = page.canvas
-                        drawPageBackground(canvas, pageWidth, pageHeight, isDark)
-                        yPosition = 40
-                    }
-                    yPosition += 16
-                    yPosition = drawEmiSchedule(canvas, emiTransactions, pageWidth, yPosition, regular, bold)
+                    yPosition = drawEmiSchedule(
+                        canvas, emiTransactions, pageWidth, pageHeight, yPosition + 16, regular, bold, ::nextPage
+                    )
                 }
 
                 // Settlement history
                 if (includeSettlementHistory && !settlementHistory.isNullOrEmpty()) {
                     yPosition += 12
                     if (yPosition > pageHeight - 160) {
-                        drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                        pdfDocument.finishPage(page)
-                        pageNumber++
-                        val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                        page   = pdfDocument.startPage(newInfo)
-                        canvas = page.canvas
-                        drawPageBackground(canvas, pageWidth, pageHeight, isDark)
+                        nextPage()
                         yPosition = 40
                     }
                     yPosition = drawSectionHeader(canvas, "Settlement History", pageWidth, yPosition, bold)
@@ -239,20 +265,14 @@ class StatementGenerator(private val context: Context) {
 
                     val sortedHistory = settlementHistory.sortedByDescending { it.timestamp }
                     // Hoisted paints for settlement history rows
-                    val shRowFillPaint = Paint().apply { color = BG_RAISED }
-                    val shDatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = TEXT_MUTED }
-                    val shNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = TEXT_PRIMARY }
-                    val shLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = TEXT_MUTED }
-                    val shSepPaint = Paint().apply { strokeWidth = 0.5f; color = OUTLINE }
+                    val shRowFillPaint = Paint().apply { color = statementStyle.surface }
+                    val shDatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = statementStyle.mutedText }
+                    val shNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = statementStyle.text }
+                    val shLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = statementStyle.mutedText }
+                    val shSepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
                     for (entry in sortedHistory) {
                         if (yPosition > pageHeight - 90) {
-                            drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                            pdfDocument.finishPage(page)
-                            pageNumber++
-                            val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                            page   = pdfDocument.startPage(newInfo)
-                            canvas = page.canvas
-                            drawPageBackground(canvas, pageWidth, pageHeight, isDark)
+                            nextPage()
                             yPosition = 40
                         }
                         yPosition = drawSettlementHistoryRow(canvas, entry, pageWidth, yPosition, regular, bold, shRowFillPaint, shDatePaint, shNamePaint, shLabelPaint, shSepPaint)
@@ -265,66 +285,45 @@ class StatementGenerator(private val context: Context) {
                 if (includeSavingsDetails && effectiveSavings.isNotEmpty()) {
                     yPosition += 12
                     if (yPosition > pageHeight - 180) {
-                        drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
-                        pdfDocument.finishPage(page)
-                        pageNumber++
-                        val newInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
-                        page   = pdfDocument.startPage(newInfo)
-                        canvas = page.canvas
-                        drawPageBackground(canvas, pageWidth, pageHeight, isDark)
+                        nextPage()
                         yPosition = 40
                     }
-                    yPosition = drawSavingsSection(canvas, effectiveSavings, pageWidth, pageHeight, yPosition, regular, bold)
+                    drawSavingsSection(canvas, effectiveSavings, pageWidth, pageHeight, yPosition, regular, bold, ::nextPage)
                 }
 
                 drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)
                 pdfDocument.finishPage(page)
 
-                val fileName = "statement_${customer.name.replace(" ", "_")}_${System.currentTimeMillis()}.pdf"
-                val file = File(context.cacheDir, fileName)
-                pdfDocument.writeTo(file.outputStream())
-                pdfDocument.close()
-
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val pdf = try {
+                    writePdf(pdfDocument, "statement_${safeName}_")
+                } finally {
+                    pdfDocument.close()
+                }
+                sharePdf(pdf)
             }
         }
     }
 
-    // ── Page background: gradient matching app theme ──────────────────────────
-    private fun drawPageBackground(canvas: Canvas, pageWidth: Int, pageHeight: Int, isDark: Boolean) {
-        if (isDark) {
-            val bgPaint = Paint().apply {
-                shader = LinearGradient(
-                    0f, 0f, 0f, pageHeight.toFloat(),
-                    intArrayOf(0xFF0B0E1A.toInt(), DARK_BG_DEEP, DARK_BG_SOFT),
-                    floatArrayOf(0f, 0.45f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-            }
-            canvas.drawRect(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat(), bgPaint)
-            // Subtle indigo-cyan glow blobs — tucked into page corners away from content
-            val glow1 = Paint().apply { color = 0x1A6366F1.toInt() }  // indigo (reduced alpha)
-            val glow2 = Paint().apply { color = 0x1210B981.toInt() }  // emerald (reduced alpha)
-            val glow3 = Paint().apply { color = 0x0F06B6D4.toInt() }  // cyan (reduced alpha)
-            canvas.drawCircle(pageWidth * 0.92f, pageHeight * 0.04f, 70f, glow1)
-            canvas.drawCircle(pageWidth * 0.06f, pageHeight * 0.96f, 80f, glow2)
-            canvas.drawCircle(pageWidth * 0.95f, pageHeight * 0.93f, 60f, glow3)
-        } else {
-            val bgPaint = Paint().apply {
-                shader = LinearGradient(
-                    0f, 0f, 0f, pageHeight.toFloat(),
-                    intArrayOf(0xFFFFFFFF.toInt(), 0xFFEDE9FE.toInt(), LIGHT_BG_SOFT),
-                    floatArrayOf(0f, 0.5f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-            }
-            canvas.drawRect(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat(), bgPaint)
-            // Subtle light indigo glow blobs — tucked into page corners away from content
-            val glow1 = Paint().apply { color = 0x126366F1.toInt() }  // indigo (reduced alpha)
-            val glow2 = Paint().apply { color = 0x0C10B981.toInt() }  // emerald (reduced alpha)
-            canvas.drawCircle(pageWidth * 0.93f, pageHeight * 0.04f, 65f, glow1)
-            canvas.drawCircle(pageWidth * 0.05f, pageHeight * 0.95f, 70f, glow2)
+    private fun writePdf(document: PdfDocument, prefix: String): File {
+        val statements = File(context.cacheDir, "statements")
+        check(statements.isDirectory || statements.mkdirs() || statements.isDirectory) {
+            "Could not prepare statement storage."
         }
+        val file = File.createTempFile(prefix, ".pdf", statements)
+        try {
+            file.outputStream().use(document::writeTo)
+            return file
+        } catch (failure: Throwable) {
+            file.delete()
+            throw failure
+        }
+    }
+
+    private fun sharePdf(pdf: File): List<Uri> = try {
+        listOf(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdf))
+    } catch (failure: Throwable) {
+        pdf.delete()
+        throw failure
     }
 
     // ── Header: logo + app name + title + customer name ───────────────────────
@@ -340,19 +339,18 @@ class StatementGenerator(private val context: Context) {
         val logoX    = 40f
         val logoY    = startY.toFloat()
 
-        // Draw Radafiq logo (gradient circle + ر letterform)
         drawRadafiqLogo(canvas, logoX, logoY, logoSize)
 
         // App name beside logo
         val appNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize  = 18f
             typeface  = bold
-            color     = PRIMARY
+            color     = statementStyle.primary
         }
         val appSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize  = 9f
             typeface  = regular
-            color     = TEXT_MUTED
+            color     = statementStyle.mutedText
         }
         canvas.drawText("Radafiq", logoX + logoSize + 10f, logoY + 28f, appNamePaint)
         canvas.drawText("Customer Statement", logoX + logoSize + 10f, logoY + 42f, appSubPaint)
@@ -360,7 +358,7 @@ class StatementGenerator(private val context: Context) {
         // Divider line
         val linePaint = Paint().apply {
             strokeWidth = 1f
-            color       = OUTLINE
+            color       = statementStyle.outline
         }
         val lineY = logoY + logoSize + 12f
         canvas.drawLine(40f, lineY, (pageWidth - 40).toFloat(), lineY, linePaint)
@@ -368,13 +366,13 @@ class StatementGenerator(private val context: Context) {
         // Customer name + date
         val customerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 22f
-            typeface = bold
-            color    = TEXT_PRIMARY
+            typeface = statementStyle.headline
+            color    = statementStyle.text
         }
         val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 9f
             typeface = regular
-            color    = TEXT_MUTED
+            color    = statementStyle.mutedText
         }
         val generatedDate = LocalDateTime.now()
             .format(DateTimeFormatter.ofPattern("dd MMM yyyy"))
@@ -389,20 +387,27 @@ class StatementGenerator(private val context: Context) {
     private fun drawRadafiqLogo(canvas: Canvas, x: Float, y: Float, size: Float) {
         val bitmap = runCatching {
             context.assets.open("logo-Photoroom.png").use { stream ->
-                android.graphics.BitmapFactory.decodeStream(stream)
+                BitmapFactory.decodeStream(stream)
             }
         }.getOrNull() ?: return
 
         val bw = bitmap.width.toFloat()
         val bh = bitmap.height.toFloat()
-        val scale = minOf(size / bw, size / bh)
+        val scale = minOf((size - 8f) / bw, (size - 8f) / bh)
         val w = bw * scale
         val h = bh * scale
         val offsetX = (size - w) / 2f
         val offsetY = (size - h) / 2f
         val dst = RectF(x + offsetX, y + offsetY, x + offsetX + w, y + offsetY + h)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val tile = RectF(x, y, x + size, y + size)
+        paint.color = Color.WHITE
+        canvas.drawRoundRect(tile, 8f, 8f, paint)
         canvas.drawBitmap(bitmap, null, dst, paint)
+        paint.color = statementStyle.outline
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(tile, 8f, 8f, paint)
     }
 
     // ── Summary: 3 metric boxes ───────────────────────────────────────────────
@@ -419,9 +424,9 @@ class StatementGenerator(private val context: Context) {
         // FIX-11: "Customer Paid" should reflect actual payments (settled + partial),
         // not the manually-entered creditDueAmount field.
         val boxes = listOf(
-            Triple("Total Used",    formatMoney(totalAmount),   PRIMARY),
-            Triple("Customer Paid", formatMoney(paidAmount),    GREEN_BRAND),
-            Triple("Balance Due",   formatMoney(balance),       if (balance > 0) RED_ACCENT else GREEN_BRAND)
+            Triple("Total Used",    formatMoney(totalAmount),   statementStyle.primary),
+            Triple("Customer Paid", formatMoney(paidAmount),    statementStyle.primary),
+            Triple("Balance Due",   formatMoney(balance),       if (balance > 0) statementStyle.error else statementStyle.primary)
         )
         return drawMetricBoxRow(canvas, boxes, pageWidth, startY, regular, bold)
     }
@@ -438,23 +443,23 @@ class StatementGenerator(private val context: Context) {
         val totalTxns = logicalGroups.size
         val settled = logicalGroups.count { group -> group.all { it.isSettled } }
         val partial = logicalGroups.count { group ->
-            !group.all { it.isSettled } && group.any { it.partialPaidAmount > 0 }
+            !group.all { it.isSettled } && group.any { it.isSettled || it.partialPaidAmount > 0 }
         }
         val unpaid = logicalGroups.count { group ->
-            !group.all { it.isSettled } && group.none { it.partialPaidAmount > 0 }
+            group.none { it.isSettled || it.partialPaidAmount > 0 }
         }
 
         val amtSettled = logicalGroups.filter { g -> g.all { it.isSettled } }.sumOf { g -> g.sumOf { it.amount } }
-        val amtPartial = logicalGroups.filter { g -> !g.all { it.isSettled } && g.any { it.partialPaidAmount > 0 } }
-            .sumOf { g -> g.sumOf { (it.amount - it.partialPaidAmount).coerceAtLeast(0.0) } }
-        val amtUnpaid = logicalGroups.filter { g -> !g.all { it.isSettled } && g.none { it.partialPaidAmount > 0 } }
+        val amtPartial = logicalGroups.filter { g -> !g.all { it.isSettled } && g.any { it.isSettled || it.partialPaidAmount > 0 } }
+            .sumOf { g -> g.sumOf { it.outstanding } }
+        val amtUnpaid = logicalGroups.filter { g -> g.none { it.isSettled || it.partialPaidAmount > 0 } }
             .sumOf { g -> g.sumOf { it.amount } }
 
         // Section header
         val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 11f
             typeface = bold
-            color    = TEXT_MUTED
+            color    = statementStyle.mutedText
         }
         canvas.drawText("DUES OVERVIEW", 40f, startY.toFloat(), headerPaint)
 
@@ -465,9 +470,9 @@ class StatementGenerator(private val context: Context) {
 
         data class DueBox(val label: String, val count: String, val amount: String, val color: Int)
         val dueBoxes = listOf(
-            DueBox("Settled",       "$settled of $totalTxns", formatMoney(amtSettled), GREEN_SETTLED),
-            DueBox("Partial Paid",  "$partial of $totalTxns", formatMoney(amtPartial), ORANGE_PENDING),
-            DueBox("Unpaid",        "$unpaid of $totalTxns",  formatMoney(amtUnpaid),  RED_ACCENT)
+            DueBox("Settled",       "$settled of $totalTxns", formatMoney(amtSettled), statementStyle.primary),
+            DueBox("Partial Paid",  "$partial of $totalTxns", formatMoney(amtPartial), statementStyle.warning),
+            DueBox("Unpaid",        "$unpaid of $totalTxns",  formatMoney(amtUnpaid),  statementStyle.error)
         )
 
         dueBoxes.forEachIndexed { i, box ->
@@ -478,7 +483,7 @@ class StatementGenerator(private val context: Context) {
             val radius = 10f
 
             // Card fill
-            val fillPaint = Paint().apply { this.color = BG_RAISED }
+            val fillPaint = Paint().apply { this.color = statementStyle.surface }
             canvas.drawRoundRect(RectF(left, top, right, bot), radius, radius, fillPaint)
 
             // Left accent bar — clip to card shape so it respects rounded corners
@@ -495,7 +500,7 @@ class StatementGenerator(private val context: Context) {
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style       = Paint.Style.STROKE
                 strokeWidth = 1f
-                this.color  = OUTLINE
+                this.color  = statementStyle.outline
             }
             canvas.drawRoundRect(RectF(left, top, right, bot), radius, radius, borderPaint)
 
@@ -503,7 +508,7 @@ class StatementGenerator(private val context: Context) {
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize   = 8f
                 typeface   = bold
-                this.color = TEXT_MUTED
+                this.color = statementStyle.mutedText
             }
             canvas.drawText(box.label, left + 12f, top + 16f, labelPaint)
 
@@ -519,7 +524,7 @@ class StatementGenerator(private val context: Context) {
             val amtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize   = 8f
                 typeface   = bold
-                this.color = TEXT_MUTED
+                this.color = statementStyle.mutedText
             }
             canvas.drawText(box.amount, left + 12f, top + 52f, amtPaint)
         }
@@ -546,20 +551,20 @@ class StatementGenerator(private val context: Context) {
             val top   = startY.toFloat()
             val bot   = (startY + boxH).toFloat()
 
-            val fillPaint = Paint().apply { this.color = BG_RAISED }
+            val fillPaint = Paint().apply { this.color = statementStyle.surface }
             canvas.drawRoundRect(RectF(left, top, right, bot), 10f, 10f, fillPaint)
 
             val borderPaint = Paint().apply {
                 style       = Paint.Style.STROKE
                 strokeWidth = 1f
-                this.color  = OUTLINE
+                this.color  = statementStyle.outline
             }
             canvas.drawRoundRect(RectF(left, top, right, bot), 10f, 10f, borderPaint)
 
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize   = 8f
                 typeface   = bold
-                this.color = TEXT_MUTED
+                this.color = statementStyle.mutedText
             }
             canvas.drawText(label, left + 10f, top + 16f, labelPaint)
 
@@ -585,13 +590,13 @@ class StatementGenerator(private val context: Context) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 11f
             typeface = bold
-            color    = TEXT_MUTED
+            color    = statementStyle.mutedText
         }
         canvas.drawText(title.uppercase(), 40f, startY.toFloat(), paint)
 
         val linePaint = Paint().apply {
             strokeWidth = 1f
-            color       = OUTLINE
+            color       = statementStyle.outline
         }
         canvas.drawLine(40f, (startY + 5).toFloat(), (pageWidth - 40).toFloat(), (startY + 5).toFloat(), linePaint)
 
@@ -601,46 +606,48 @@ class StatementGenerator(private val context: Context) {
     // ── Split transaction row ─────────────────────────────────────────────────
     private fun drawSplitTransactionRow(
         canvas: Canvas,
-        splits: List<CustomerTransaction>,
+        row: StatementRow,
         pageWidth: Int,
         startY: Int,
         regular: Typeface,
         bold: Typeface
     ): Int {
+        val splits = row.transactions
         val first = splits.first()
-        val total = splits.sumOf { it.amount }
         val allSettled = splits.all { it.isSettled }
+        val partiallyPaid = splits.any { it.isSettled || it.partialPaidAmount > 0 }
         val rowH = 38
         val left  = 40f
         val right = (pageWidth - 40).toFloat()
 
-        val rowFill = Paint().apply { color = BG_RAISED }
+        val rowFill = Paint().apply { color = statementStyle.surface }
         canvas.drawRoundRect(RectF(left, startY.toFloat(), right, (startY + rowH).toFloat()), 8f, 8f, rowFill)
 
         val statusColor = when {
-            allSettled -> GREEN_SETTLED
-            splits.any { it.partialPaidAmount > 0 } -> ORANGE_PENDING
-            else -> RED_ACCENT
+            allSettled -> statementStyle.primary
+            partiallyPaid -> statementStyle.warning
+            else -> statementStyle.error
         }
-        val barPaint = Paint().apply { color = PRIMARY }
+        val barPaint = Paint().apply { color = statementStyle.primary }
         canvas.drawRoundRect(RectF(left, startY.toFloat(), left + 4f, (startY + rowH).toFloat()), 4f, 4f, barPaint)
 
-        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = TEXT_PRIMARY }
-        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = TEXT_MUTED }
-        val amountPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 11f; typeface = bold; color = PRIMARY }
+        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = statementStyle.text }
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = statementStyle.mutedText }
+        val amountPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 11f; typeface = bold; color = statementStyle.primary }
         val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = statusColor }
 
         canvas.drawText(first.transactionDate, left + 10f, startY + 14f, labelPaint)
-        canvas.drawText(first.name, left + 80f, startY + 14f, namePaint)
-        canvas.drawText(formatMoney(total), right - 120f, startY + 14f, amountPaint)
+        canvas.drawText(fitText(first.name, right - left - 210f, namePaint), left + 80f, startY + 14f, namePaint)
+        canvas.drawText(formatMoney(row.amount), right - 120f, startY + 14f, amountPaint)
         val splitStatus = when {
             allSettled -> "✓ Settled"
-            splits.any { it.partialPaidAmount > 0 } -> "~ Partial"
+            partiallyPaid -> "~ Partial"
             else -> "✗ Unpaid"
         }
-        canvas.drawText(splitStatus, right - 120f, startY + 26f, statusPaint)
+        canvas.drawText(splitStatus, left + 80f, startY + 28f, statusPaint)
+        canvas.drawText("Balance ${formatMoney(row.runningBalance)}", right - 120f, startY + 28f, labelPaint)
 
-        val sepPaint = Paint().apply { strokeWidth = 0.5f; color = OUTLINE }
+        val sepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
         canvas.drawLine(left, (startY + rowH).toFloat(), right, (startY + rowH).toFloat(), sepPaint)
 
         return startY + rowH + 4
@@ -649,25 +656,26 @@ class StatementGenerator(private val context: Context) {
     // ── Transaction row ───────────────────────────────────────────────────────
     private fun drawTransactionRow(
         canvas: Canvas,
-        transaction: CustomerTransaction,
+        row: StatementRow,
         pageWidth: Int,
         startY: Int,
         regular: Typeface,
         bold: Typeface
     ): Int {
+        val transaction = row.transactions.single()
         val rowH   = 38
         val left   = 40f
         val right  = (pageWidth - 40).toFloat()
 
         // Row background
-        val rowFill = Paint().apply { color = BG_RAISED }
+        val rowFill = Paint().apply { color = statementStyle.surface }
         canvas.drawRoundRect(RectF(left, startY.toFloat(), right, (startY + rowH).toFloat()), 8f, 8f, rowFill)
 
         // Status color + left bar
         val statusColor = when {
-            transaction.isSettled                          -> GREEN_SETTLED
-            transaction.partialPaidAmount > 0              -> ORANGE_PENDING
-            else                                           -> RED_ACCENT
+            transaction.isSettled                          -> statementStyle.primary
+            transaction.partialPaidAmount > 0              -> statementStyle.warning
+            else                                           -> statementStyle.error
         }
         val barPaint = Paint().apply { color = statusColor }
         canvas.drawRoundRect(RectF(left, startY.toFloat(), left + 4f, (startY + rowH).toFloat()), 4f, 4f, barPaint)
@@ -675,17 +683,17 @@ class StatementGenerator(private val context: Context) {
         val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 8f
             typeface = bold
-            color    = TEXT_MUTED
+            color    = statementStyle.mutedText
         }
         val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 10f
             typeface = bold
-            color    = TEXT_PRIMARY
+            color    = statementStyle.text
         }
         val amountPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 11f
             typeface = bold
-            color    = PRIMARY
+            color    = statementStyle.primary
         }
         val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 8f
@@ -697,7 +705,7 @@ class StatementGenerator(private val context: Context) {
         val textBot = startY + 28f
 
         canvas.drawText(transaction.transactionDate, left + 10f, textTop, datePaint)
-        canvas.drawText(transaction.name, left + 80f, textTop, namePaint)
+        canvas.drawText(fitText(transaction.name, right - left - 210f, namePaint), left + 80f, textTop, namePaint)
 
         val statusText = when {
             transaction.isSettled                     -> "✓ Settled"
@@ -705,44 +713,60 @@ class StatementGenerator(private val context: Context) {
             else                                      -> "✗ Unpaid"
         }
         canvas.drawText(formatMoney(transaction.amount), right - 120f, textTop, amountPaint)
-        canvas.drawText(statusText, right - 120f, textBot, statusPaint)
+        canvas.drawText(statusText, left + 80f, textBot, statusPaint)
+        canvas.drawText("Balance ${formatMoney(row.runningBalance)}", right - 120f, textBot, datePaint)
 
         // Separator
         val sepPaint = Paint().apply {
             strokeWidth = 0.5f
-            color       = OUTLINE
+            color       = statementStyle.outline
         }
         canvas.drawLine(left, (startY + rowH).toFloat(), right, (startY + rowH).toFloat(), sepPaint)
 
         return startY + rowH + 4
     }
 
-    // ── EMI schedule with glass-morphism card styling ──────────────────────────
     private fun drawEmiSchedule(
-        canvas: Canvas,
+        firstCanvas: Canvas,
         emiTransactions: List<CustomerTransaction>,
         pageWidth: Int,
+        pageHeight: Int,
         startY: Int,
         regular: Typeface,
-        bold: Typeface
+        bold: Typeface,
+        nextPage: () -> Canvas
     ): Int {
-        var yPos = drawSectionHeader(canvas, "EMI Schedule", pageWidth, startY, bold)
-        yPos += 4
-
-        val grouped = emiTransactions.groupBy { it.emiGroupId }
+        var canvas = firstCanvas
+        var yPos = startY
+        var needsHeading = true
+        val headerRowH = 32
+        val rowH = 36
+        val pageBottom = pageHeight - 44
+        val sectionHeadingH = 18
+        val maxRowsPerCard = (pageBottom - 40 - sectionHeadingH - headerRowH - 4) / (rowH + 2)
+        val cards = emiTransactions.groupBy { it.emiGroupId }.values.flatMap { transactions ->
+            val sorted = transactions.sortedBy { it.emiIndex }
+            sorted.chunked(maxRowsPerCard).map { rows -> sorted to rows }
+        }
         val cardLeft = 40f
         val cardRight = (pageWidth - 40).toFloat()
 
-        for ((_, txns) in grouped) {
-            val sorted = txns.sortedBy { it.emiIndex }
-            val first  = sorted.first()
+        for ((group, rows) in cards) {
+            val first = group.first()
             val groupName = first.name.substringBefore(" — EMI").ifBlank { first.name }
-            val headerRowH = 32
-            val rowH = 36
+            val groupHeight = headerRowH + rows.size * (rowH + 2) + 4
+            if (yPos + groupHeight + (if (needsHeading) sectionHeadingH else 0) > pageBottom) {
+                canvas = nextPage()
+                yPos = 40
+                needsHeading = true
+            }
+            if (needsHeading) {
+                yPos = drawSectionHeader(canvas, "EMI Schedule", pageWidth, yPos, bold) + 4
+                needsHeading = false
+            }
 
             // Card background for EMI group
-            val cardFill = Paint().apply { color = BG_RAISED }
-            val groupHeight = headerRowH + sorted.size * (rowH + 2) + 4
+            val cardFill = Paint().apply { color = statementStyle.surface }
             val cardTop = yPos.toFloat()
             val cardBot = (yPos + groupHeight).toFloat()
 
@@ -759,7 +783,7 @@ class StatementGenerator(private val context: Context) {
             // Left accent bar — clipped to card shape so corners don't bleed
             canvas.save()
             canvas.clipPath(cardPath)
-            val barPaint = Paint().apply { color = TEAL }
+            val barPaint = Paint().apply { color = statementStyle.secondary }
             canvas.drawRect(RectF(cardLeft, cardTop, cardLeft + 4f, cardBot), barPaint)
             canvas.restore()
 
@@ -767,42 +791,42 @@ class StatementGenerator(private val context: Context) {
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = 1f
-                color = OUTLINE
+                color = statementStyle.outline
             }
             canvas.drawRoundRect(cardRect, cardRadius, cardRadius, borderPaint)
 
             // Group header row — slightly darker background
-            val headerBgPaint = Paint().apply { color = if (isDark()) 0xFF1A1E42.toInt() else 0xFFEEF2FF.toInt() }
+            val headerBgPaint = Paint().apply { color = statementStyle.raisedSurface }
             canvas.drawRoundRect(
                 RectF(cardLeft + 4f, cardTop, cardRight, cardTop + headerRowH),
                 0f, 0f, headerBgPaint
             )
 
             val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 10f; typeface = bold; color = TEAL
+                textSize = 10f; typeface = bold; color = statementStyle.secondary
             }
             val countPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 9f; typeface = regular; color = TEXT_MUTED
+                textSize = 9f; typeface = regular; color = statementStyle.mutedText
                 textAlign = Paint.Align.RIGHT
             }
-            val paidCount = sorted.count { it.isSettled }
+            val paidCount = group.count { it.isSettled }
             canvas.drawText(groupName, cardLeft + 14f, yPos + 20f, namePaint)
             canvas.drawText(
-                "$paidCount/${sorted.size} paid",
+                "$paidCount/${group.size} paid",
                 cardRight - 14f, yPos + 20f, countPaint
             )
             yPos += headerRowH
 
             // Separator after header
-            val sepPaint = Paint().apply { strokeWidth = 0.5f; color = OUTLINE }
+            val sepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
             canvas.drawLine(cardLeft + 4f, yPos.toFloat(), cardRight, yPos.toFloat(), sepPaint)
 
             // Installment rows
             val instDatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 8f; typeface = bold; color = TEXT_MUTED
+                textSize = 8f; typeface = bold; color = statementStyle.mutedText
             }
             val instLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 9f; typeface = regular; color = TEXT_PRIMARY
+                textSize = 9f; typeface = regular; color = statementStyle.text
             }
             val instAmountPaintRight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize = 10f; typeface = bold; textAlign = Paint.Align.RIGHT
@@ -811,8 +835,8 @@ class StatementGenerator(private val context: Context) {
                 textSize = 8f; typeface = bold; textAlign = Paint.Align.RIGHT
             }
 
-            for (tx in sorted) {
-                val statusColor = if (tx.isSettled) GREEN_SETTLED else ORANGE_PENDING
+            for (tx in rows) {
+                val statusColor = if (tx.isSettled) statementStyle.primary else statementStyle.warning
                 instAmountPaintRight.color = statusColor
                 instStatusPaintRight.color = statusColor
 
@@ -854,9 +878,6 @@ class StatementGenerator(private val context: Context) {
         return yPos
     }
 
-    /** Helper to determine if the active palette is dark mode. */
-    private fun isDark(): Boolean = BG_DEEP == DARK_BG_DEEP
-
     // ── Footer ────────────────────────────────────────────────────────────────
     private fun drawFooter(
         canvas: Canvas,
@@ -868,19 +889,19 @@ class StatementGenerator(private val context: Context) {
         // Footer divider
         val linePaint = Paint().apply {
             strokeWidth = 0.8f
-            color       = OUTLINE
+            color       = statementStyle.outline
         }
         canvas.drawLine(40f, (pageHeight - 44).toFloat(), 555f, (pageHeight - 44).toFloat(), linePaint)
 
         val leftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 8f
             typeface = regular
-            color    = PRIMARY
+            color    = statementStyle.primary
         }
         val rightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 8f
             typeface = regular
-            color    = TEXT_MUTED
+            color    = statementStyle.mutedText
         }
 
         val timestamp = LocalDateTime.now()
@@ -914,9 +935,9 @@ class StatementGenerator(private val context: Context) {
         val right  = (pageWidth - 40).toFloat()
 
         val entryColor = when (entry.type) {
-            "settled" -> GREEN_SETTLED
-            "partial" -> ORANGE_PENDING
-            else -> RED_ACCENT
+            "settled" -> statementStyle.primary
+            "partial" -> statementStyle.warning
+            else -> statementStyle.error
         }
 
         canvas.drawRoundRect(RectF(left, startY.toFloat(), right, (startY + rowH).toFloat()), 8f, 8f, rowFillPaint)
@@ -940,14 +961,16 @@ class StatementGenerator(private val context: Context) {
     }
 
     private fun drawSavingsSection(
-        canvas: Canvas,
+        firstCanvas: Canvas,
         entries: List<SavingsEntry>,
         pageWidth: Int,
         pageHeight: Int,
         startY: Int,
         regular: Typeface,
-        bold: Typeface
-    ): Int {
+        bold: Typeface,
+        nextPage: () -> Canvas
+    ) {
+        var canvas = firstCanvas
         var yPos = drawSectionHeader(canvas, "Savings Details", pageWidth, startY, bold)
         yPos += 8
 
@@ -957,28 +980,31 @@ class StatementGenerator(private val context: Context) {
         val netSavings = totalDeposits - totalWithdrawals
 
         val boxes = listOf(
-            Triple("Total Deposits",  formatMoney(totalDeposits),   GREEN_BRAND),
-            Triple("Total Withdrawn", formatMoney(totalWithdrawals), ORANGE_PENDING),
-            Triple("Net Savings",     formatMoney(netSavings),      if (netSavings >= 0) GREEN_BRAND else RED_ACCENT)
+            Triple("Total Deposits",  formatMoney(totalDeposits),   statementStyle.primary),
+            Triple("Total Withdrawn", formatMoney(totalWithdrawals), statementStyle.warning),
+            Triple("Net Savings",     formatMoney(netSavings),      if (netSavings >= 0) statementStyle.primary else statementStyle.error)
         )
         yPos = drawMetricBoxRow(canvas, boxes, pageWidth, yPos, regular, bold)
         yPos += 10
 
         // Hoisted paints — same properties for all entries, created once
-        val rowFillPaint = Paint().apply { color = BG_RAISED }
-        val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = TEXT_MUTED }
-        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = TEXT_PRIMARY }
-        val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = TEXT_MUTED }
-        val sepPaint = Paint().apply { strokeWidth = 0.5f; color = OUTLINE }
+        val rowFillPaint = Paint().apply { color = statementStyle.surface }
+        val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = statementStyle.mutedText }
+        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = statementStyle.text }
+        val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = statementStyle.mutedText }
+        val sepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
 
         for (entry in sorted) {
-            if (yPos > pageHeight - 90) break // prevent overflow (matches other section thresholds)
+            if (yPos > pageHeight - 90) {
+                canvas = nextPage()
+                yPos = drawSectionHeader(canvas, "Savings Details (continued)", pageWidth, 40, bold) + 8
+            }
             val rowH   = 38
             val left   = 40f
             val right  = (pageWidth - 40).toFloat()
 
             val isDeposit = entry.type == com.radafiq.data.models.SavingsType.DEPOSIT
-            val entryColor = if (isDeposit) GREEN_BRAND else RED_ACCENT
+            val entryColor = if (isDeposit) statementStyle.primary else statementStyle.error
 
             canvas.drawRoundRect(RectF(left, yPos.toFloat(), right, (yPos + rowH).toFloat()), 8f, 8f, rowFillPaint)
 
@@ -1000,7 +1026,30 @@ class StatementGenerator(private val context: Context) {
             yPos += rowH + 4
         }
 
-        return yPos
+    }
+
+    private fun wrapText(text: String, width: Float, paint: Paint): List<String> = buildList {
+        val line = text.replace(Regex("\\s+"), " ").trim()
+        var start = 0
+        while (start < line.length) {
+            val count = paint.breakText(line, start, line.length, true, width, null)
+            var end = start + count.coerceAtLeast(1)
+            if (end < line.length) {
+                val space = line.lastIndexOf(' ', end)
+                if (space > start) end = space
+                if (line[end - 1].isHighSurrogate()) end--
+            }
+            add(line.substring(start, end))
+            start = if (line.getOrNull(end) == ' ') end + 1 else end
+        }
+    }
+
+    private fun fitText(text: String, width: Float, paint: Paint): String {
+        val singleLine = text.replace(Regex("\\s+"), " ").trim()
+        if (paint.measureText(singleLine) <= width) return singleLine
+        val count = paint.breakText(singleLine, true, width - paint.measureText("…"), null)
+        val end = if (count > 0 && Character.isHighSurrogate(singleLine[count - 1])) count - 1 else count
+        return singleLine.take(end) + "…"
     }
 
     private fun formatMoney(amount: Double): String {

@@ -72,7 +72,7 @@ class DriveBackupRepository {
 
             try {
                 ensureSuccess(connection)
-                connection.inputStream.bufferedReader().use(BufferedReader::readText)
+                BackupJsonSerializer.readBackup(connection.inputStream)
             } finally {
                 connection.disconnect()
             }

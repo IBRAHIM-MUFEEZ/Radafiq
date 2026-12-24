@@ -4,6 +4,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.ui.text.font.FontFamily
 import android.app.Activity
+import android.graphics.drawable.ColorDrawable
+import android.view.Window
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -196,22 +198,25 @@ private fun appStyle(
     letterSpacing: Float = 0f
 ): TextStyle {
     return base.copy(
+        fontFamily = FontFamily.Default,
         fontWeight = weight,
         letterSpacing = letterSpacing.sp
     )
 }
 
 private val RadafiqTypography = Typography(
+    displayLarge = appStyle(BaseTypography.displayLarge, FontWeight.Normal),
+    displayMedium = appStyle(BaseTypography.displayMedium, FontWeight.Normal),
     displaySmall = appStyle(BaseTypography.displaySmall, FontWeight.SemiBold, -0.8f),
     headlineLarge = BaseTypography.headlineLarge.copy(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, fontSize = 38.sp,
+        fontFamily = FontFamily.Default, fontWeight = FontWeight.Normal, fontSize = 38.sp,
         lineHeight = 42.sp, letterSpacing = (-1.5).sp
     ),
     headlineMedium = BaseTypography.headlineMedium.copy(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, letterSpacing = (-0.8).sp
+        fontFamily = FontFamily.Default, fontWeight = FontWeight.Normal, letterSpacing = (-0.8).sp
     ),
     headlineSmall = BaseTypography.headlineSmall.copy(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Medium, letterSpacing = (-0.45).sp
+        fontFamily = FontFamily.Default, fontWeight = FontWeight.Medium, letterSpacing = (-0.45).sp
     ),
     titleLarge = appStyle(BaseTypography.titleLarge, FontWeight.SemiBold, 0.01f),
     titleMedium = appStyle(BaseTypography.titleMedium, FontWeight.SemiBold, 0.01f),
@@ -232,6 +237,21 @@ private val RadafiqShapes = Shapes(
     extraLarge = RoundedCornerShape(26.dp)
 )
 
+private fun radafiqColors(themeMode: AppThemeMode) =
+    if (themeMode == AppThemeMode.DARK) RadafiqDarkColors else RadafiqLightColors
+
+internal fun Window.applyRadafiqAppearance(themeMode: AppThemeMode) {
+    // Android composites the window background behind the content during scroll capture.
+    val background = radafiqColors(themeMode).background.toArgb()
+    if ((decorView.background as? ColorDrawable)?.color != background) {
+        setBackgroundDrawable(ColorDrawable(background))
+    }
+    val controller = WindowCompat.getInsetsController(this, decorView)
+    val useDarkIcons = themeMode == AppThemeMode.LIGHT
+    controller.isAppearanceLightStatusBars = useDarkIcons
+    controller.isAppearanceLightNavigationBars = useDarkIcons
+}
+
 @Composable
 fun RadafiqTheme(
     themeMode: AppThemeMode = AppThemeMode.DARK,
@@ -243,18 +263,13 @@ fun RadafiqTheme(
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !useDarkTheme
-            controller.isAppearanceLightNavigationBars = !useDarkTheme
-
-            val windowBg = (if (useDarkTheme) DarkBg else LightBg).toArgb()
-            window.decorView.setBackgroundColor(windowBg)
+            window.applyRadafiqAppearance(themeMode)
         }
     }
 
     CompositionLocalProvider(LocalRadafiqDarkTheme provides useDarkTheme) {
         MaterialTheme(
-            colorScheme = if (useDarkTheme) RadafiqDarkColors else RadafiqLightColors,
+            colorScheme = radafiqColors(themeMode),
             typography = RadafiqTypography,
             shapes = RadafiqShapes,
             content = content

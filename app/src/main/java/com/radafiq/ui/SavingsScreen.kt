@@ -68,6 +68,8 @@ import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.SavingsType
 import com.radafiq.data.models.IndianAccountCatalog
+import com.radafiq.data.models.AccountKind
+import com.radafiq.data.models.AccountOption
 import com.radafiq.viewmodel.MainViewModel
 
 // ── Full-screen savings detail for a customer ─────────────────────────────────
@@ -154,11 +156,13 @@ fun CustomerSavingsScreen(
     }
 
     if (showDepositDialog) {
+        val accountUsage by vm.accountUsage.collectAsState()
         SavingsEntryDialog(
             title = "Deposit",
             confirmLabel = "Deposit",
             confirmColor = MaterialTheme.colorScheme.primary,
             showBankAccountSelector = true,
+            accountUsage = accountUsage,
             onDismiss = { showDepositDialog = false },
             onConfirm = { amount, note, date, bankAccountId, bankAccountName ->
                 vm.addSavingsDeposit(customer.id, customer.name, amount, note, bankAccountId, bankAccountName, date)
@@ -173,13 +177,12 @@ fun CustomerSavingsScreen(
     val withdrawableAccounts = remember(customer.savingsEntries) {
         val map = linkedMapOf<String, BankBreakdown>()
         customer.savingsEntries.forEach { e ->
-            if (e.bankAccountId.isBlank()) return@forEach
             val key = e.bankAccountId
             val existing = map[key]
             if (existing == null) {
                 map[key] = BankBreakdown(
                     id = key,
-                    name = e.bankAccountName.ifBlank { e.bankAccountId },
+                    name = if (key.isBlank()) "Unassigned savings" else e.bankAccountName.ifBlank { key },
                     deposited = if (e.type == SavingsType.DEPOSIT) e.amount else 0.0,
                     withdrawn = if (e.type == SavingsType.WITHDRAWAL) e.amount else 0.0
                 )
@@ -199,8 +202,8 @@ fun CustomerSavingsScreen(
             confirmLabel = "Withdraw",
             confirmColor = warningColor(),
             showBankAccountSelector = false,
-            maxAmount = if (withdrawableAccounts.isNotEmpty()) null else customer.savingsBalance,
-            withdrawableAccounts = withdrawableAccounts.ifEmpty { null },
+            maxAmount = customer.savingsBalance,
+            withdrawableAccounts = withdrawableAccounts,
             onDismiss = { showWithdrawDialog = false },
             onConfirm = { amount, note, date, bankAccountId, bankAccountName ->
                 vm.addSavingsWithdrawal(customer.id, customer.name, amount, note, bankAccountId, bankAccountName, date)
@@ -249,13 +252,12 @@ private fun SavingsBalanceCard(
     val bankBreakdown = remember(customer.savingsEntries) {
         val map = linkedMapOf<String, BankBreakdown>()
         customer.savingsEntries.forEach { e ->
-            if (e.bankAccountId.isBlank()) return@forEach
             val key = e.bankAccountId
             val existing = map[key]
             if (existing == null) {
                 map[key] = BankBreakdown(
                     id = key,
-                    name = e.bankAccountName.ifBlank { e.bankAccountId },
+                    name = if (key.isBlank()) "Unassigned savings" else e.bankAccountName.ifBlank { key },
                     deposited = if (e.type == SavingsType.DEPOSIT) e.amount else 0.0,
                     withdrawn = if (e.type == SavingsType.WITHDRAWAL) e.amount else 0.0
                 )
@@ -513,6 +515,7 @@ private fun SavingsEntryDialog(
     confirmColor: Color,
     maxAmount: Double? = null,
     showBankAccountSelector: Boolean = false,
+    accountUsage: Map<String, Int> = emptyMap(),
     withdrawableAccounts: List<BankBreakdown>? = null,
     onDismiss: () -> Unit,
     onConfirm: (amount: String, note: String, date: String, bankAccountId: String, bankAccountName: String) -> Unit
@@ -523,28 +526,27 @@ private fun SavingsEntryDialog(
     var showDatePicker by remember { mutableStateOf(false) }
 
     // Bank account selector state (deposit)
-    val allBankAccounts = remember { IndianAccountCatalog.bankAccounts }
-    var selectedBankId   by remember { mutableStateOf(allBankAccounts.firstOrNull()?.id ?: "") }
-    var selectedBankName by remember { mutableStateOf(allBankAccounts.firstOrNull()?.name ?: "") }
-    var bankDropdownExpanded by remember { mutableStateOf(false) }
+    val bankAccounts = remember {
+        IndianAccountCatalog.bankAccounts + AccountOption("", "No specific account", AccountKind.BANK_ACCOUNT)
+    }
+    var selectedBank by remember { mutableStateOf(bankAccounts.first()) }
 
     // Withdrawal account selector state — keyed on withdrawableAccounts so it
     // re-initialises when the available accounts change (real-time balance updates)
-    var selectedWithdrawAcctName by remember(withdrawableAccounts) { mutableStateOf(withdrawableAccounts?.firstOrNull()?.name ?: "") }
+    var selectedWithdrawAcctId by remember { mutableStateOf(withdrawableAccounts?.firstOrNull()?.id) }
     var withdrawDropdownExpanded by remember { mutableStateOf(false) }
 
     val isWithdrawal = withdrawableAccounts != null
-    val selectedAccountBalance = remember(selectedWithdrawAcctName, withdrawableAccounts) {
-        if (isWithdrawal && selectedWithdrawAcctName.isNotBlank()) {
-            withdrawableAccounts?.find { it.name == selectedWithdrawAcctName }?.balance ?: 0.0
-        } else {
-            maxAmount ?: 0.0
-        }
-    }
-    val effectiveMaxAmount = if (isWithdrawal) selectedAccountBalance else maxAmount
+    val selectedWithdrawAccount = withdrawableAccounts?.find { it.id == selectedWithdrawAcctId }
+        ?: withdrawableAccounts?.firstOrNull()
+    val selectedAccountBalance = selectedWithdrawAccount?.balance ?: 0.0
+    val effectiveMaxAmount = if (isWithdrawal) {
+        minOf(selectedAccountBalance, maxAmount ?: selectedAccountBalance)
+    } else maxAmount
 
     val parsedAmount = amount.toDoubleOrNull() ?: 0.0
-    val isValid = parsedAmount > 0.0 && (effectiveMaxAmount == null || parsedAmount <= effectiveMaxAmount)
+    val isValid = parsedAmount.isFinite() && parsedAmount > 0.0 &&
+        (effectiveMaxAmount == null || parsedAmount <= effectiveMaxAmount)
 
     val confirmation = rememberOperationConfirmation()
     AlertDialog(
@@ -553,11 +555,11 @@ private fun SavingsEntryDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 // Withdrawal: bank account dropdown with balances
-                if (isWithdrawal && withdrawableAccounts != null) {
+                if (withdrawableAccounts != null) {
                     if (withdrawableAccounts.isNotEmpty()) {
                         Box(modifier = Modifier.fillMaxWidth()) {
                             OutlinedTextField(
-                                value = selectedWithdrawAcctName,
+                                value = selectedWithdrawAccount?.name.orEmpty(),
                                 onValueChange = {},
                                 readOnly = true,
                                 label = { Text("Bank Account") },
@@ -591,7 +593,7 @@ private fun SavingsEntryDialog(
                                             }
                                         },
                                         onClick = {
-                                            selectedWithdrawAcctName = acct.name
+                                            selectedWithdrawAcctId = acct.id
                                             amount = ""
                                             withdrawDropdownExpanded = false
                                         }
@@ -599,7 +601,7 @@ private fun SavingsEntryDialog(
                                 }
                             }
                         }
-                        if (selectedWithdrawAcctName.isNotBlank()) {
+                        if (selectedWithdrawAccount != null) {
                             Text(
                                 text = "Available: ${formatMoney(selectedAccountBalance)}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -661,50 +663,14 @@ private fun SavingsEntryDialog(
                     )
                 }
 
-                if (!isWithdrawal && showBankAccountSelector && allBankAccounts.isNotEmpty()) {
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        OutlinedTextField(
-                            value = selectedBankName.ifBlank { "— No specific account —" },
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("Bank Account (where savings are held)") },
-                            trailingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.KeyboardArrowDown,
-                                    contentDescription = "Select bank account"
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .clickable { bankDropdownExpanded = true }
-                        )
-                        DropdownMenu(
-                            expanded = bankDropdownExpanded,
-                            onDismissRequest = { bankDropdownExpanded = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("— No specific account —") },
-                                onClick = {
-                                    selectedBankId = ""
-                                    selectedBankName = ""
-                                    bankDropdownExpanded = false
-                                }
-                            )
-                            allBankAccounts.forEach { acct ->
-                                DropdownMenuItem(
-                                    text = { Text(acct.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    onClick = {
-                                        selectedBankId = acct.id
-                                        selectedBankName = acct.name
-                                        bankDropdownExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
+                if (!isWithdrawal && showBankAccountSelector) {
+                    AccountOptionDropdown(
+                        label = "Bank Account (where savings are held)",
+                        selectedOption = selectedBank,
+                        options = bankAccounts,
+                        onOptionSelected = { selectedBank = it },
+                        accountUsage = accountUsage
+                    )
                 }
                 OutlinedTextField(
                     value = note,
@@ -724,14 +690,15 @@ private fun SavingsEntryDialog(
                         if (isWithdrawal) "Record withdrawal" else "Record deposit"
                     ) {
                         if (isWithdrawal) {
-                            val acct = withdrawableAccounts?.find { it.name == selectedWithdrawAcctName }
-                            onConfirm(amount, note, date, acct?.id ?: "", acct?.name ?: "")
+                            selectedWithdrawAccount?.let { account ->
+                                onConfirm(amount, note, date, account.id, account.name.takeIf { account.id.isNotBlank() }.orEmpty())
+                            }
                         } else {
-                            onConfirm(amount, note, date, selectedBankId, selectedBankName)
+                            onConfirm(amount, note, date, selectedBank.id, selectedBank.name.takeIf { selectedBank.id.isNotBlank() }.orEmpty())
                         }
                     }
                 },
-                enabled = isValid && (!isWithdrawal || (withdrawableAccounts?.isNotEmpty() == true && selectedWithdrawAcctName.isNotBlank())),
+                enabled = isValid && (!isWithdrawal || selectedWithdrawAccount != null),
                 colors = ButtonDefaults.buttonColors(containerColor = confirmColor)
             ) {
                 Text(confirmLabel)
