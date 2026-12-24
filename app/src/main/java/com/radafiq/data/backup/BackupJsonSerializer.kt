@@ -39,6 +39,7 @@ object BackupJsonSerializer {
             put("transactions", recordsToJson(payload.transactions))
             put("payments", recordsToJson(payload.payments))
             put("savings", recordsToJson(payload.savings))
+            put("activityLog", recordsToJson(payload.activityLog))
             if (payload.transactionHistory.isNotEmpty()) {
                 put("transactionHistory", JSONArray().apply {
                     payload.transactionHistory.forEach { history ->
@@ -89,7 +90,8 @@ object BackupJsonSerializer {
             transactions = transactions,
             payments = jsonToRecords(root.optJSONArray("payments")),
             savings = jsonToRecords(root.optJSONArray("savings")),
-            transactionHistory = history
+            transactionHistory = history,
+            activityLog = if (root.has("activityLog")) jsonToRecords(root.getJSONArray("activityLog")) else emptyList()
         )
     }
 

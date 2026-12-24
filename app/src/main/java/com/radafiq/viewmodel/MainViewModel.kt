@@ -256,9 +256,15 @@ class MainViewModel(
     private val _aggregates = MutableStateFlow(DashboardAggregates())
     val aggregates: StateFlow<DashboardAggregates> = _aggregates.asStateFlow()
 
-    // ── Frequently-used account IDs across ALL customers (for transaction editor) ──
-    private val _frequentAccountIds = MutableStateFlow<Set<String>>(emptySet())
-    val frequentAccountIds: StateFlow<Set<String>> = _frequentAccountIds.asStateFlow()
+    private val _accountUsage = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val accountUsage: StateFlow<Map<String, Int>> = _accountUsage.asStateFlow()
+
+    suspend fun getActivityLog() = repository.getActivityLog()
+
+    suspend fun renameCustomer(customerId: String, oldName: String, name: String) {
+        repository.renameCustomer(customerId, oldName, name)
+        scheduleAutoBackup()
+    }
 
     private var _snapshotVersion = 0L // simple counter, incremented on each data change
 
@@ -271,14 +277,13 @@ class MainViewModel(
             combine(_cards, _customers) { cards, customers ->
                 _snapshotVersion++
                 val aggregates = computeAggregates(_snapshotVersion, cards, customers)
-                // Also compute frequent account IDs while we're here
-                val freq = mutableSetOf<String>()
-                for (c in customers) {
-                    for (t in c.transactions) {
-                        freq.add(t.accountId)
-                    }
-                }
-                _frequentAccountIds.value = freq
+                val transactionAccounts = customers.asSequence().flatMap { it.transactions.asSequence() }
+                    .filter { it.accountKind != AccountKind.PERSON && it.accountId.isNotBlank() }
+                    .distinctBy { it.accountId to it.groupKey() }
+                    .map { it.accountId }
+                val savingsAccounts = customers.asSequence().flatMap { it.savingsEntries.asSequence() }
+                    .map { it.bankAccountId }.filter { it.isNotBlank() }
+                _accountUsage.value = (transactionAccounts + savingsAccounts).groupingBy { it }.eachCount()
                 aggregates
             }.collect { result ->
                 _aggregates.value = result
@@ -342,59 +347,23 @@ class MainViewModel(
         _draftTransaction.value = DraftTransactionState()
     }
 
-    // ── Optimistic local update ───────────────────────────────────────────────
-    // Immediately mutates _customers in-memory so the UI reflects writes instantly.
-    // The real Firestore snapshot will overwrite this with server-confirmed data shortly after.
-    // NOTE: optimistic ADD is intentionally excluded — it would create temp IDs that break
-    // the delete flow. Firestore snapshot arrives fast enough that the add latency is acceptable.
-
-    private fun optimisticallyAddTransaction(customerId: String, txn: CustomerTransaction) {
-        _customers.value = _customers.value.map { customer ->
-            if (customer.id != customerId) return@map customer
-            val newTxns = customer.transactions + txn
-            rebuildSummary(customer, newTxns)
-        }
-    }
-
-    private fun optimisticallyUpdateTransaction(transactionId: String, update: (CustomerTransaction) -> CustomerTransaction) {
-        _customers.value = _customers.value.map { customer ->
-            val idx = customer.transactions.indexOfFirst { it.id == transactionId }
-            if (idx < 0) return@map customer
-            val newTxns = customer.transactions.toMutableList().also { it[idx] = update(it[idx]) }
-            rebuildSummary(customer, newTxns)
-        }
-    }
-
-    private fun optimisticallyDeleteTransaction(transactionId: String) {
-        _customers.value = _customers.value.map { customer ->
-            val newTxns = customer.transactions.filter { it.id != transactionId }
-            if (newTxns.size == customer.transactions.size) return@map customer
-            rebuildSummary(customer, newTxns)
-        }
-    }
-
-    /** Rebuilds a CustomerSummary with a new transaction list, recomputing all totals. */
     private fun rebuildSummary(customer: CustomerSummary, newTxns: List<CustomerTransaction>): CustomerSummary {
         val visible = newTxns.filter { it.isVisibleInTransactions() }
         val totalAmount = visible.sumOf { it.amount }
         val settledAmount = visible.filter { it.isSettled }.sumOf { it.amount }
         val partialAmount = visible.filter { !it.isSettled }.sumOf { it.partialPaidAmount }
         val paidAmount = customer.manualPaidAmount + settledAmount + partialAmount
-        val sorted = newTxns.sortedWith(
-            compareByDescending<CustomerTransaction> { it.transactionDate }.thenByDescending { it.id }
-        )
         return customer.copy(
             totalAmount = totalAmount,
             creditDueAmount = paidAmount,
             settledTransactionAmount = settledAmount,
             partialPaidAmount = partialAmount,
             balance = (totalAmount - paidAmount).coerceAtLeast(0.0),
-            transactions = sorted,
+            transactions = newTxns.sortedWith(compareByDescending<CustomerTransaction> { it.transactionDate }.thenByDescending { it.id }),
             snapshotVersion = customer.snapshotVersion + 1
         )
     }
 
-    // Sync status for the customers tab sync button
     enum class SyncState { IDLE, SYNCING, SUCCESS, ERROR }
     data class SyncStatus(val state: SyncState = SyncState.IDLE, val message: String = "")
     private val _syncStatus = MutableStateFlow(SyncStatus())
@@ -469,6 +438,7 @@ class MainViewModel(
         _cards.value = emptyList()
         _customers.value = emptyList()
         _deletedCustomers.value = emptyList()
+        _accountUsage.value = emptyMap()
         _driveOperationMessage.value = null
         _draftTransaction.value = DraftTransactionState()
         _aggregates.value = DashboardAggregates()
@@ -501,7 +471,7 @@ class MainViewModel(
         val user = FirebaseAuth.getInstance().currentUser ?: return
         val email = user.email ?: return
         val activeRepository = repository
-        if (!driveOperationMutex.tryLock()) return
+        driveOperationMutex.lock()
         try {
             val uploaded = withTimeout(30_000L) {
                 val token = CredentialManagerHelper.fetchDriveToken(context, email)
@@ -625,7 +595,7 @@ class MainViewModel(
     fun addCustomer(name: String, onCreated: (customerId: String) -> Unit = {}) {
         val trimmedName = name.trim()
         if (trimmedName.isBlank()) return
-        viewModelScope.launch {
+        launchLedgerWrite("Could not add the customer.") {
             val id = repository.addCustomer(trimmedName)
             onCreated(id)
         }
@@ -719,7 +689,7 @@ class MainViewModel(
         // For non-person accounts, accountId must be non-blank
         if (accountKind != AccountKind.PERSON && accountId.isBlank()) return
         val safeDate = transactionDate.ifBlank { LocalDate.now().toString() }
-        viewModelScope.launch {
+        launchLedgerWrite("Could not add the transaction.") {
             repository.addTransaction(
                 customerId = customerId,
                 transactionName = transactionName.trim(),
@@ -813,19 +783,7 @@ class MainViewModel(
         if (transactionId.isBlank()) return
         if (transactionName.isBlank()) return
         val safeDate = transactionDate.ifBlank { LocalDate.now().toString() }
-        // Optimistic update — reflect in UI immediately
-        optimisticallyUpdateTransaction(transactionId) { old ->
-            old.copy(
-                name = transactionName.trim(),
-                accountId = accountId,
-                accountName = accountName,
-                accountKind = accountKind,
-                amount = parsedAmount,
-                personName = personName.trim(),
-                dueDate = dueDate
-            ).withStoredDate(safeDate)
-        }
-        viewModelScope.launch {
+        launchLedgerWrite("Could not save the transaction edit. Reopen it and try again.") {
             repository.updateTransaction(
                 transactionId = transactionId,
                 transactionName = transactionName.trim(),
@@ -858,16 +816,7 @@ class MainViewModel(
             android.util.Log.w("DeleteTxn", "Skipped: blank or temp id")
             return
         }
-        optimisticallyDeleteTransaction(transactionId)
-        viewModelScope.launch {
-            try {
-                repository.deleteTransaction(transactionId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                android.util.Log.e("DeleteTxn", "Could not delete the transaction")
-            }
-        }
+        deleteTransactions(listOf(transactionId))
     }
 
     /**

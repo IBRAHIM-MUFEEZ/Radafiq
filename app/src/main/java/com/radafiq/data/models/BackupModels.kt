@@ -21,5 +21,6 @@ data class FirestoreBackupPayload(
     val transactions: List<BackupRecord> = emptyList(),
     val payments: List<BackupRecord> = emptyList(),
     val savings: List<BackupRecord> = emptyList(),
-    val transactionHistory: List<BackupTransactionHistory> = emptyList()
+    val transactionHistory: List<BackupTransactionHistory> = emptyList(),
+    val activityLog: List<BackupRecord> = emptyList()
 )

@@ -10,20 +10,20 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import android.os.ParcelFileDescriptor
 import androidx.core.content.FileProvider
 import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
 import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.AccountKind
+import com.radafiq.data.models.LedgerActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.coroutines.coroutineContext
 
@@ -48,10 +48,119 @@ internal enum class StatementFormat(val mimeType: String) {
     PNG("image/png")
 }
 
+internal data class StatementRow(
+    val transactions: List<CustomerTransaction>,
+    val amount: Double,
+    val runningBalance: Double
+)
+
+private val CustomerTransaction.outstanding: Double
+    get() = if (isSettled) 0.0 else (amount - partialPaidAmount).coerceAtLeast(0.0)
+
+internal fun statementRows(
+    transactions: List<CustomerTransaction>,
+    includeSettled: Boolean
+): List<StatementRow> {
+    val ordered = transactions.asSequence()
+        .filter { it.isVisibleInTransactions() }
+        .distinctBy { it.id }
+        .sortedWith(compareBy<CustomerTransaction> { it.transactionDate }.thenBy { it.createdAt })
+
+    var balance = 0.0
+    return ordered.groupBy { transaction ->
+        if (transaction.isSplit) "split:${transaction.splitGroupId}" else "transaction:${transaction.id}"
+    }.values.filter { includeSettled || it.any { transaction -> !transaction.isSettled } }
+        .map { group ->
+            val outstanding = group.sumOf { it.outstanding }
+            balance += outstanding
+            StatementRow(group, group.sumOf { it.amount }, balance)
+        }
+}
+
 internal class StatementGenerator(
     private val context: Context,
     private val statementStyle: StatementStyle
 ) {
+    suspend fun generateActivityLog(entries: List<LedgerActivity>, zone: ZoneId): Result<List<Uri>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(entries.isNotEmpty())
+                val width = 595
+                val height = 842
+                val left = 40f
+                val right = width - left
+                val heading = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = statementStyle.headline
+                    textSize = 24f
+                    color = statementStyle.text
+                }
+                val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = statementStyle.emphasis
+                    textSize = 11f
+                    color = statementStyle.text
+                }
+                val detail = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = statementStyle.body
+                    textSize = 10f
+                    color = statementStyle.mutedText
+                }
+                val timestamp = Paint(detail).apply { textAlign = Paint.Align.RIGHT }
+                val surface = Paint().apply { color = statementStyle.surface }
+
+                val document = PdfDocument()
+                val pdf = try {
+                    var pageNumber = 0
+                    var top = 76f
+                    fun newPage(): PdfDocument.Page {
+                        top = 76f
+                        pageNumber++
+                        val page = document.startPage(PdfDocument.PageInfo.Builder(width, height, pageNumber).create())
+                        page.canvas.drawColor(statementStyle.background)
+                        page.canvas.drawText("Activity log", left, 56f, heading)
+                        page.canvas.drawText("Page $pageNumber", right, 812f, timestamp)
+                        return page
+                    }
+
+                    var page = newPage()
+                    try {
+                        for (entry in entries) {
+                            coroutineContext.ensureActive()
+                            val lines = entry.detailLines(::formatMoney).flatMap { text ->
+                                wrapText(text, right - left - 24f, detail)
+                            }
+                            var offset = 0
+                            do {
+                                val remaining = lines.size - offset
+                                // Keep normal entries together. A long edit can continue on another page.
+                                if (top + 23f + 14f * minOf(remaining, 49) > 790f) {
+                                    document.finishPage(page)
+                                    page = newPage()
+                                }
+                                val count = minOf(remaining, ((790f - top - 23f) / 14f).toInt())
+                                val height = 23f + 14f * count
+                                val canvas = page.canvas
+                                val label = entry.action.label + if (offset > 0) " (continued)" else ""
+                                canvas.drawRoundRect(RectF(left, top, right, top + height), 8f, 8f, surface)
+                                canvas.drawText(label, left + 12f, top + 15f, title)
+                                canvas.drawText(entry.formattedTime(zone), right - 12f, top + 15f, timestamp)
+                                repeat(count) { index ->
+                                    canvas.drawText(lines[offset + index], left + 12f, top + 29f + index * 14f, detail)
+                                }
+                                top += height + 6f
+                                offset += count
+                            } while (offset < lines.size)
+                        }
+                    } finally {
+                        document.finishPage(page)
+                    }
+                    writePdf(document, "activity_log_")
+                } finally {
+                    document.close()
+                }
+                sharePdf(pdf)
+            }
+        }
+
     suspend fun generateStatement(
         customer: CustomerSummary,
         generatedByName: String = "Radafiq User",
@@ -61,19 +170,28 @@ internal class StatementGenerator(
         includeSettlementHistory: Boolean = true,
         includeSavingsDetails: Boolean = true,
         settlementHistory: List<CustomerSettlementEntry>? = null,
-        savingsEntries: List<SavingsEntry>? = null
+        savingsEntries: List<SavingsEntry>? = null,
+        imageViewport: StatementImageViewport? = null
     ): Result<List<Uri>> {
         return withContext(Dispatchers.IO) {
             runCatching {
+                val rows = statementRows(customer.transactions, includeSettled)
+                if (format == StatementFormat.PNG) {
+                    return@runCatching StatementImageRenderer(
+                        context, statementStyle, imageViewport ?: StatementImageViewport.from(context)
+                    ).render(
+                        customer = customer,
+                        rows = rows,
+                        includeSettled = includeSettled,
+                        installments = if (includeEmiDetails) customer.transactions.filter { it.isEmi }.sortedBy { it.transactionDate } else emptyList(),
+                        history = if (includeSettlementHistory) settlementHistory.orEmpty().sortedByDescending { it.timestamp } else emptyList(),
+                        savings = if (includeSavingsDetails) savingsEntries ?: customer.savingsEntries else emptyList()
+                    )
+                }
                 val regular = statementStyle.body
                 val bold = statementStyle.emphasis
                 val safeName = customer.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
                     .trim('_', '.').take(60).ifBlank { "customer" }
-                val statements = File(context.cacheDir, "statements")
-                check(statements.isDirectory || statements.mkdirs() || statements.isDirectory) {
-                    "Could not prepare statement storage."
-                }
-
                 val pdfDocument = PdfDocument()
                 val pageWidth  = 595
                 val pageHeight = 842
@@ -100,71 +218,30 @@ internal class StatementGenerator(
                 yPosition = drawHeader(canvas, customer, pageWidth, 32, regular, bold)
                 yPosition += 18
 
-                // Build ordered groups for transactions
-                val allTransactions = customer.transactions
-                    .filter { it.isVisibleInTransactions() }
-                    .sortedWith(compareByDescending<CustomerTransaction> { it.transactionDate }.thenByDescending { it.amount })
-
-                // Group splits together
-                val splitMap = linkedMapOf<String, MutableList<CustomerTransaction>>()
-                val allOrderedGroups = mutableListOf<List<CustomerTransaction>>()
-                allTransactions.forEach { t ->
-                    if (t.splitGroupId.isNotBlank()) {
-                        val list = splitMap.getOrPut(t.splitGroupId) { mutableListOf() }
-                        if (list.isEmpty()) allOrderedGroups.add(list)
-                        list.add(t)
-                    } else {
-                        allOrderedGroups.add(listOf(t))
-                    }
-                }
-
-                val settledGroups = allOrderedGroups.filter { g -> g.all { it.isSettled } }
-                val unsettledGroups = allOrderedGroups.filter { g -> !g.all { it.isSettled } }
-
-                // If including only unsettled, recompute totals from unsettled groups
-                val effectiveGroups = if (includeSettled) allOrderedGroups else unsettledGroups
-                val effectiveTotal = effectiveGroups.sumOf { g -> g.sumOf { it.amount } }
-                val effectivePaid = effectiveGroups.sumOf { g ->
-                    g.sumOf { it.partialPaidAmount } + if (g.all { it.isSettled }) g.sumOf { it.amount } else 0.0
-                }
-                val effectiveBalance = effectiveTotal - effectivePaid
+                val effectiveTotal = rows.sumOf { it.amount }
+                val effectiveBalance = rows.lastOrNull()?.runningBalance ?: 0.0
+                val effectivePaid = effectiveTotal - effectiveBalance
 
                 yPosition = drawSummary(canvas, effectiveTotal, effectivePaid, effectiveBalance, pageWidth, yPosition, regular, bold)
                 yPosition += 18
 
-                yPosition = drawDuesSummary(canvas, effectiveGroups, pageWidth, yPosition, regular, bold)
+                yPosition = drawDuesSummary(canvas, rows.map { it.transactions }, pageWidth, yPosition, regular, bold)
                 yPosition += 18
 
-                fun drawGroupList(groups: List<List<CustomerTransaction>>, y: Int): Int {
-                    var yy = y
-                    for (group in groups) {
-                        if (yy > pageHeight - 110) {
+                if (rows.isNotEmpty()) {
+                    val label = if (includeSettled) "All Transactions" else "Unsettled Transactions"
+                    yPosition = drawSectionHeader(canvas, "$label (${rows.size})", pageWidth, yPosition, bold) + 8
+                    for (row in rows) {
+                        if (yPosition > pageHeight - 110) {
                             nextPage()
-                            yy = 40
+                            yPosition = 40
                         }
-                        yy = if (group.size > 1) {
-                            drawSplitTransactionRow(canvas, group, pageWidth, yy, regular, bold)
+                        yPosition = if (row.transactions.size > 1) {
+                            drawSplitTransactionRow(canvas, row, pageWidth, yPosition, regular, bold)
                         } else {
-                            drawTransactionRow(canvas, group.first(), pageWidth, yy, regular, bold)
+                            drawTransactionRow(canvas, row, pageWidth, yPosition, regular, bold)
                         }
                     }
-                    return yy
-                }
-
-                // If including settled, draw settled transactions section
-                if (includeSettled && settledGroups.isNotEmpty()) {
-                    yPosition = drawSectionHeader(canvas, "Settled Transactions (${settledGroups.size})", pageWidth, yPosition, bold)
-                    yPosition += 8
-                    yPosition = drawGroupList(settledGroups, yPosition)
-                    yPosition += 12
-                }
-
-                // Unsettled transactions — always shown
-                if (unsettledGroups.isNotEmpty()) {
-                    val unsettledLabel = if (includeSettled) "Unsettled" else "All Transactions"
-                    yPosition = drawSectionHeader(canvas, "$unsettledLabel Transactions (${unsettledGroups.size})", pageWidth, yPosition, bold)
-                    yPosition += 8
-                    yPosition = drawGroupList(unsettledGroups, yPosition)
                     yPosition += 12
                 }
 
@@ -218,77 +295,35 @@ internal class StatementGenerator(
                 pdfDocument.finishPage(page)
 
                 val pdf = try {
-                    File.createTempFile("statement_${safeName}_", ".pdf", statements).also { file ->
-                        try {
-                            file.outputStream().use(pdfDocument::writeTo)
-                        } catch (failure: Throwable) {
-                            file.delete()
-                            throw failure
-                        }
-                    }
+                    writePdf(pdfDocument, "statement_${safeName}_")
                 } finally {
                     pdfDocument.close()
                 }
-                shareFiles(pdf, format)
+                sharePdf(pdf)
             }
         }
     }
 
-    private suspend fun shareFiles(pdf: File, format: StatementFormat): List<Uri> {
-        var files = listOf(pdf)
+    private fun writePdf(document: PdfDocument, prefix: String): File {
+        val statements = File(context.cacheDir, "statements")
+        check(statements.isDirectory || statements.mkdirs() || statements.isDirectory) {
+            "Could not prepare statement storage."
+        }
+        val file = File.createTempFile(prefix, ".pdf", statements)
         try {
-            if (format == StatementFormat.PNG) files = renderImagePages(pdf)
-            return files.map { file ->
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            }
+            file.outputStream().use(document::writeTo)
+            return file
         } catch (failure: Throwable) {
-            files.forEach { it.delete() }
+            file.delete()
             throw failure
-        } finally {
-            if (format == StatementFormat.PNG) pdf.delete()
         }
     }
 
-    private suspend fun renderImagePages(pdf: File): List<File> {
-        val descriptor = ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)
-        val renderer = try {
-            PdfRenderer(descriptor)
-        } catch (failure: Exception) {
-            descriptor.close()
-            throw failure
-        }
-
-        val files = mutableListOf<File>()
-        try {
-            renderer.use {
-                val digits = it.pageCount.toString().length
-                repeat(it.pageCount) { index ->
-                    coroutineContext.ensureActive()
-                    it.openPage(index).use { page ->
-                        // Draw from PDF vectors at three pixels per point (216 dpi).
-                        val bitmap = Bitmap.createBitmap(page.width * 3, page.height * 3, Bitmap.Config.ARGB_8888)
-                        try {
-                            bitmap.eraseColor(statementStyle.background)
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            val pageNumber = (index + 1).toString().padStart(digits, '0')
-                            val file = File(pdf.parentFile, "${pdf.nameWithoutExtension}_page-$pageNumber.png")
-                            files.add(file)
-                            file.outputStream().use { stream ->
-                                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
-                                    "Could not save statement image."
-                                }
-                            }
-                        } finally {
-                            bitmap.recycle()
-                        }
-                    }
-                }
-            }
-            return files
-        } catch (failure: Throwable) {
-            files.forEach { it.delete() }
-            throw failure
-        }
+    private fun sharePdf(pdf: File): List<Uri> = try {
+        listOf(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdf))
+    } catch (failure: Throwable) {
+        pdf.delete()
+        throw failure
     }
 
     // ── Header: logo + app name + title + customer name ───────────────────────
@@ -408,16 +443,16 @@ internal class StatementGenerator(
         val totalTxns = logicalGroups.size
         val settled = logicalGroups.count { group -> group.all { it.isSettled } }
         val partial = logicalGroups.count { group ->
-            !group.all { it.isSettled } && group.any { it.partialPaidAmount > 0 }
+            !group.all { it.isSettled } && group.any { it.isSettled || it.partialPaidAmount > 0 }
         }
         val unpaid = logicalGroups.count { group ->
-            !group.all { it.isSettled } && group.none { it.partialPaidAmount > 0 }
+            group.none { it.isSettled || it.partialPaidAmount > 0 }
         }
 
         val amtSettled = logicalGroups.filter { g -> g.all { it.isSettled } }.sumOf { g -> g.sumOf { it.amount } }
-        val amtPartial = logicalGroups.filter { g -> !g.all { it.isSettled } && g.any { it.partialPaidAmount > 0 } }
-            .sumOf { g -> g.sumOf { (it.amount - it.partialPaidAmount).coerceAtLeast(0.0) } }
-        val amtUnpaid = logicalGroups.filter { g -> !g.all { it.isSettled } && g.none { it.partialPaidAmount > 0 } }
+        val amtPartial = logicalGroups.filter { g -> !g.all { it.isSettled } && g.any { it.isSettled || it.partialPaidAmount > 0 } }
+            .sumOf { g -> g.sumOf { it.outstanding } }
+        val amtUnpaid = logicalGroups.filter { g -> g.none { it.isSettled || it.partialPaidAmount > 0 } }
             .sumOf { g -> g.sumOf { it.amount } }
 
         // Section header
@@ -571,15 +606,16 @@ internal class StatementGenerator(
     // ── Split transaction row ─────────────────────────────────────────────────
     private fun drawSplitTransactionRow(
         canvas: Canvas,
-        splits: List<CustomerTransaction>,
+        row: StatementRow,
         pageWidth: Int,
         startY: Int,
         regular: Typeface,
         bold: Typeface
     ): Int {
+        val splits = row.transactions
         val first = splits.first()
-        val total = splits.sumOf { it.amount }
         val allSettled = splits.all { it.isSettled }
+        val partiallyPaid = splits.any { it.isSettled || it.partialPaidAmount > 0 }
         val rowH = 38
         val left  = 40f
         val right = (pageWidth - 40).toFloat()
@@ -589,7 +625,7 @@ internal class StatementGenerator(
 
         val statusColor = when {
             allSettled -> statementStyle.primary
-            splits.any { it.partialPaidAmount > 0 } -> statementStyle.warning
+            partiallyPaid -> statementStyle.warning
             else -> statementStyle.error
         }
         val barPaint = Paint().apply { color = statementStyle.primary }
@@ -601,14 +637,15 @@ internal class StatementGenerator(
         val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = statusColor }
 
         canvas.drawText(first.transactionDate, left + 10f, startY + 14f, labelPaint)
-        canvas.drawText(first.name, left + 80f, startY + 14f, namePaint)
-        canvas.drawText(formatMoney(total), right - 120f, startY + 14f, amountPaint)
+        canvas.drawText(fitText(first.name, right - left - 210f, namePaint), left + 80f, startY + 14f, namePaint)
+        canvas.drawText(formatMoney(row.amount), right - 120f, startY + 14f, amountPaint)
         val splitStatus = when {
             allSettled -> "✓ Settled"
-            splits.any { it.partialPaidAmount > 0 } -> "~ Partial"
+            partiallyPaid -> "~ Partial"
             else -> "✗ Unpaid"
         }
-        canvas.drawText(splitStatus, right - 120f, startY + 26f, statusPaint)
+        canvas.drawText(splitStatus, left + 80f, startY + 28f, statusPaint)
+        canvas.drawText("Balance ${formatMoney(row.runningBalance)}", right - 120f, startY + 28f, labelPaint)
 
         val sepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
         canvas.drawLine(left, (startY + rowH).toFloat(), right, (startY + rowH).toFloat(), sepPaint)
@@ -619,12 +656,13 @@ internal class StatementGenerator(
     // ── Transaction row ───────────────────────────────────────────────────────
     private fun drawTransactionRow(
         canvas: Canvas,
-        transaction: CustomerTransaction,
+        row: StatementRow,
         pageWidth: Int,
         startY: Int,
         regular: Typeface,
         bold: Typeface
     ): Int {
+        val transaction = row.transactions.single()
         val rowH   = 38
         val left   = 40f
         val right  = (pageWidth - 40).toFloat()
@@ -667,7 +705,7 @@ internal class StatementGenerator(
         val textBot = startY + 28f
 
         canvas.drawText(transaction.transactionDate, left + 10f, textTop, datePaint)
-        canvas.drawText(transaction.name, left + 80f, textTop, namePaint)
+        canvas.drawText(fitText(transaction.name, right - left - 210f, namePaint), left + 80f, textTop, namePaint)
 
         val statusText = when {
             transaction.isSettled                     -> "✓ Settled"
@@ -675,7 +713,8 @@ internal class StatementGenerator(
             else                                      -> "✗ Unpaid"
         }
         canvas.drawText(formatMoney(transaction.amount), right - 120f, textTop, amountPaint)
-        canvas.drawText(statusText, right - 120f, textBot, statusPaint)
+        canvas.drawText(statusText, left + 80f, textBot, statusPaint)
+        canvas.drawText("Balance ${formatMoney(row.runningBalance)}", right - 120f, textBot, datePaint)
 
         // Separator
         val sepPaint = Paint().apply {
@@ -987,6 +1026,30 @@ internal class StatementGenerator(
             yPos += rowH + 4
         }
 
+    }
+
+    private fun wrapText(text: String, width: Float, paint: Paint): List<String> = buildList {
+        val line = text.replace(Regex("\\s+"), " ").trim()
+        var start = 0
+        while (start < line.length) {
+            val count = paint.breakText(line, start, line.length, true, width, null)
+            var end = start + count.coerceAtLeast(1)
+            if (end < line.length) {
+                val space = line.lastIndexOf(' ', end)
+                if (space > start) end = space
+                if (line[end - 1].isHighSurrogate()) end--
+            }
+            add(line.substring(start, end))
+            start = if (line.getOrNull(end) == ' ') end + 1 else end
+        }
+    }
+
+    private fun fitText(text: String, width: Float, paint: Paint): String {
+        val singleLine = text.replace(Regex("\\s+"), " ").trim()
+        if (paint.measureText(singleLine) <= width) return singleLine
+        val count = paint.breakText(singleLine, true, width - paint.measureText("…"), null)
+        val end = if (count > 0 && Character.isHighSurrogate(singleLine[count - 1])) count - 1 else count
+        return singleLine.take(end) + "…"
     }
 
     private fun formatMoney(amount: Double): String {

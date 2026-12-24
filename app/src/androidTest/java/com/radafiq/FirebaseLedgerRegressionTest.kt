@@ -7,10 +7,16 @@ import com.google.firebase.FirebaseOptions
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
+import com.radafiq.data.backup.BackupJsonSerializer
 import com.radafiq.data.models.BackupRecord
+import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.FirestoreBackupPayload
+import com.radafiq.data.models.LedgerAction
 import com.radafiq.data.repository.FirebaseRepository
+import java.time.ZoneOffset
 import java.util.UUID
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
@@ -76,6 +82,130 @@ class FirebaseLedgerRegressionTest {
     }
 
     @Test
+    fun renameAndEditSurviveCloudSyncAndDriveBackupRoundTrip() = runBlocking {
+        withTimeout(30_000) {
+            val id = repository.addCustomer("Meera")
+            val transactions = root().collection("transactions")
+            repository.addTransaction(id, "Supplies", "card", "Card", AccountKind.CREDIT_CARD, "Meera", 7000.0, "2026-12-24")
+            val ref = transactions.get().await().documents.single().reference
+            val legacy = transactions.document("legacy")
+            legacy.set(mapOf("customerName" to " MeEra ", "accountId" to "card", "amount" to 26.0)).await()
+            val duplicateOwner = repository.addCustomer("Nila")
+            val unrelatedLegacy = transactions.document("legacy-other")
+            unrelatedLegacy.set(mapOf("customerName" to "Nila", "accountId" to "card", "amount" to 33.0)).await()
+
+            repository.renameCustomer(id, "Meera", "Nila")
+            repository.updateTransaction(ref.id, "Office supplies", "card", "Card", AccountKind.CREDIT_CARD, 9000.0, "2026-12-24")
+            repository.updateTransaction(ref.id, "Office supplies", "card", "Card", AccountKind.CREDIT_CARD, 9000.0, "2026-12-24")
+            repository.syncLedger()
+            assertEquals("Nila", root().collection("customers").document(id).get(Source.SERVER).await().getString("name"))
+            assertEquals(id, legacy.get(Source.SERVER).await().getString("customerId"))
+            assertEquals(duplicateOwner, unrelatedLegacy.get(Source.SERVER).await().getString("customerId"))
+            assertEquals(9000.0, ref.get(Source.SERVER).await().getDouble("amount"))
+            val activity = repository.getActivityLog()
+            val edit = activity.single { it.action == LedgerAction.TRANSACTION_EDITED }
+            assertEquals("Nila", edit.customerName)
+            val amount = edit.changes.single { it.field == "Amount" }
+            assertEquals("₹7,000.00", amount.oldValue)
+            assertEquals("₹9,000.00", amount.newValue)
+            val timestamp = root().collection("activityLog").document(edit.id).get(Source.SERVER).await().getTimestamp("occurredAt")!!
+            assertEquals(timestamp.seconds, edit.occurredAt.epochSecond)
+            assertEquals(timestamp.nanoseconds, edit.occurredAt.nano)
+            assertEquals("Meera", activity.single { it.action == LedgerAction.CUSTOMER_RENAMED }.changes.single().oldValue)
+
+            val backup = BackupJsonSerializer.fromJson(BackupJsonSerializer.toJson(repository.exportBackup()))
+            assertEquals("Nila", backup.transactions.single { it.id == ref.id }.fields["customerName"])
+            val restored = FirebaseRepository(db, "$owner-restored")
+            restored.restoreBackup(backup)
+            assertEquals(activity, restored.getActivityLog())
+            assertEquals("Nila", restored.exportBackup().customers.single { it.id == id }.fields["name"])
+        }
+    }
+
+    @Test
+    fun offlineTransactionEditSyncsBothVersionsAfterReconnect() = runBlocking {
+        withTimeout(30_000) {
+            val id = repository.addCustomer("Meera")
+            repository.addTransaction(id, "Office supplies", "card", "Card", AccountKind.CREDIT_CARD, "Meera", 7000.0, "2026-12-24")
+            val ref = root().collection("transactions").get(Source.SERVER).await().documents.single().reference
+            db.disableNetwork().await()
+            val edit = async {
+                repository.updateTransaction(ref.id, "Office supplies", "card", "Card", AccountKind.CREDIT_CARD, 9000.0, "2026-12-24")
+            }
+            try {
+                while (ref.get(Source.CACHE).await().getDouble("amount") != 9000.0) delay(100)
+                val cached = root().collection("activityLog").get(Source.CACHE).await().documents
+                    .single { it.getString("action") == LedgerAction.TRANSACTION_EDITED.name }
+                assertTrue(cached.getTimestamp("editedAt") != null)
+            } finally {
+                db.enableNetwork().await()
+            }
+            edit.await()
+            val change = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_EDITED }.changes.single()
+            assertEquals("₹7,000.00", change.oldValue)
+            assertEquals("₹9,000.00", change.newValue)
+        }
+    }
+
+    @Test
+    fun offlineCustomerRemovalQueuesTheActivityWithTheCustomerWrite() = runBlocking {
+        withTimeout(45_000) {
+            val id = repository.addCustomer("Meera")
+            val ref = root().collection("customers").document(id)
+            db.disableNetwork().await()
+            val removal = async { repository.deleteCustomer(id, "Meera") }
+            try {
+                while (ref.get(Source.CACHE).await().getBoolean("isDeleted") != true) delay(100)
+                val cachedLog = root().collection("activityLog").get(Source.CACHE).await()
+                assertTrue(cachedLog.documents.any { it.getString("action") == LedgerAction.CUSTOMER_REMOVED.name })
+            } finally {
+                db.enableNetwork().await()
+            }
+            removal.await()
+            assertEquals(1, repository.getActivityLog().count { it.action == LedgerAction.CUSTOMER_REMOVED })
+        }
+    }
+
+    @Test
+    fun activityLogTracksCommittedCustomerAndTransactionChanges() = runBlocking {
+        withTimeout(30_000) {
+            val customerId = repository.addCustomer("Meera")
+            repository.addTransaction(
+                customerId, "Supplies", "card", "Card", AccountKind.CREDIT_CARD,
+                "Meera", 7000.0, "2026-12-24"
+            )
+            val document = root().collection("transactions").get().await().documents.single()
+            val added = repository.getActivityLog().first()
+            assertEquals(LedgerAction.TRANSACTION_ADDED, added.action)
+            assertEquals("Supplies", added.transactionName)
+            assertEquals(7000.0, requireNotNull(added.amount), 0.0)
+            assertEquals(document.getTimestamp("createdAt")?.seconds, added.occurredAt.epochSecond)
+            assertTrue(added.formattedTime(ZoneOffset.ofHoursMinutes(5, 30)).matches(
+                Regex(".* \\d{2}:\\d{2}:\\d{2} UTC\\+05:30")
+            ))
+
+            repository.deleteTransaction(document.id)
+            repository.deleteTransaction(document.id)
+            repository.deleteCustomer(customerId, "Meera")
+            repository.deleteCustomer(customerId, "Meera")
+            repository.permanentlyDeleteCustomer(customerId, "Meera")
+
+            val entries = repository.getActivityLog()
+            assertEquals(
+                listOf(
+                    LedgerAction.CUSTOMER_DELETED, LedgerAction.CUSTOMER_REMOVED,
+                    LedgerAction.TRANSACTION_REMOVED, LedgerAction.TRANSACTION_ADDED,
+                    LedgerAction.CUSTOMER_ADDED
+                ),
+                entries.map { it.action }
+            )
+            assertTrue(entries.all { it.customerName == "Meera" })
+            assertEquals(7000.0, requireNotNull(entries[2].amount), 0.0)
+            assertFalse(document.reference.get().await().exists())
+        }
+    }
+
+    @Test
     fun deletingSameNamedCustomerKeepsOtherLedgerAndAmbiguousLegacyEntry() = runBlocking {
         withTimeout(30_000) {
             val accounts = root().collection("customers")
@@ -100,6 +230,9 @@ class FirebaseLedgerRegressionTest {
             assertTrue(transactions.document("b-charge").get().await().exists())
             assertTrue(transactions.document("legacy").get().await().getBoolean("legacyUnassigned") == true)
             assertFalse(history.get().await().exists())
+            val activity = repository.getActivityLog()
+            assertEquals(setOf(LedgerAction.TRANSACTION_REMOVED, LedgerAction.CUSTOMER_DELETED),
+                activity.map { it.action }.toSet())
             assertFalse(savings.document("a-saving").get().await().exists())
         }
     }

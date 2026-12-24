@@ -10,15 +10,23 @@ import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
 import com.radafiq.data.models.FirestoreBackupPayload
 import com.radafiq.data.models.IndianAccountCatalog
+import com.radafiq.data.models.LedgerAction
+import com.radafiq.data.models.LedgerActivity
+import com.radafiq.data.models.LedgerChange
+import com.radafiq.data.models.activityMoney
+import com.radafiq.data.models.transactionChanges
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.SavingsType
 import com.radafiq.data.models.SettlementHistoryEntry
 import com.radafiq.data.models.TransferHistoryEntry
 import com.radafiq.data.auth.LocalIdentityRepository
+import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.Transaction
@@ -42,25 +50,104 @@ class FirebaseRepository(
             "creditDueAmount" to 0.0,
             "isDeleted" to false
         )
-        val ref = customersCollection().add(data).await()
+        val ref = customersCollection().document()
+        db.batch()
+            .set(ref, data)
+            .set(activityCollection().document(), activityFields(LedgerAction.CUSTOMER_ADDED, name))
+            .commit().await()
         return ref.id
+    }
+
+    suspend fun renameCustomer(customerId: String, expectedName: String, newName: String) {
+        val name = newName.trim()
+        require(name.isNotEmpty() && name.length <= 120) { "Enter a name of up to 120 characters." }
+        if (name == expectedName) return
+        val customer = customersCollection().document(customerId)
+        val activity = activityCollection().document()
+        val oldKey = expectedName.trim().lowercase()
+        val newKey = name.lowercase()
+        val affectedKeys = setOf(oldKey, newKey)
+        // Older transactions can be linked by name alone. Pin their existing ownership before renaming.
+        val owners = customersCollection().get(Source.SERVER).await().documents
+            .groupBy { it.getString("name").orEmpty().trim().lowercase() }
+        val legacyRows = if (oldKey == newKey) emptyList() else
+            transactionsCollection().get(Source.SERVER).await().documents.filter { row ->
+                row.getString("customerId").isNullOrBlank() && row.getBoolean("legacyUnassigned") != true &&
+                    row.getString("customerName").orEmpty().trim().lowercase() in affectedKeys
+            }
+        check(legacyRows.size <= MAX_BATCH_WRITE_COUNT - 2) {
+            "This customer has too many older transactions to rename together."
+        }
+        val relatedCustomers = affectedKeys.flatMap { owners[it].orEmpty() }.map { it.reference }.distinct()
+
+        db.runTransaction { transaction ->
+            val current = transaction.get(customer)
+            check(current.exists() && current.getBoolean("isDeleted") != true &&
+                current.getString("name") == expectedName) { "The customer changed. Reopen the customer and try again." }
+            val currentOwners = relatedCustomers.map(transaction::get).filter { it.exists() }
+                .groupBy { it.getString("name").orEmpty().trim().lowercase() }
+            val migrationRows = legacyRows.map { transaction.get(it.reference) }
+            migrationRows.forEach { row ->
+                val key = row.getString("customerName").orEmpty().trim().lowercase()
+                if (row.exists() && row.getString("customerId").isNullOrBlank() &&
+                    row.getBoolean("legacyUnassigned") != true && key in affectedKeys) {
+                    val owner = currentOwners[key]?.singleOrNull()
+                    if (owner == null) {
+                        transaction.update(row.reference, "legacyUnassigned", true)
+                    } else {
+                        transaction.update(row.reference, mapOf(
+                            "customerId" to owner.id,
+                            "customerName" to if (owner.id == customerId) name else owner.getString("name").orEmpty()
+                        ))
+                    }
+                }
+            }
+            transaction.update(customer, "name", name)
+            transaction.set(activity, activityFields(
+                LedgerAction.CUSTOMER_RENAMED, name,
+                changes = listOf(LedgerChange("Customer name", expectedName, name))
+            ))
+        }.await()
     }
 
     suspend fun deleteCustomer(
         customerId: String,
         customerName: String
     ) {
-        customersCollection()
-            .document(customerId)
-            .set(
-                mapOf(
-                    "name" to customerName,
-                    "isDeleted" to true,
-                    "deletedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            )
-            .await()
+        val ref = customersCollection().document(customerId)
+        val activity = activityCollection().document()
+        val removal = mapOf("isDeleted" to true, "deletedAt" to FieldValue.serverTimestamp())
+
+        suspend fun queueRemoval(customer: DocumentSnapshot) {
+            if (customer.exists() && customer.getBoolean("isDeleted") != true) {
+                db.batch()
+                    .update(ref, removal)
+                    .set(activity, activityFields(
+                        LedgerAction.CUSTOMER_REMOVED, customer.getString("name") ?: customerName
+                    ))
+                    .commit().await()
+            }
+        }
+
+        val current = ref.get().await()
+        if (current.metadata.isFromCache) {
+            queueRemoval(current)
+            return
+        }
+        try {
+            db.runTransaction { transaction ->
+                val customer = transaction.get(ref)
+                if (customer.exists() && customer.getBoolean("isDeleted") != true) {
+                    transaction.update(ref, removal)
+                    transaction.set(activity, activityFields(
+                        LedgerAction.CUSTOMER_REMOVED, customer.getString("name") ?: customerName
+                    ))
+                }
+            }.await()
+        } catch (failure: FirebaseFirestoreException) {
+            if (failure.code != FirebaseFirestoreException.Code.UNAVAILABLE) throw failure
+            queueRemoval(ref.get(Source.CACHE).await())
+        }
     }
 
     suspend fun restoreCustomer(customerId: String) {
@@ -113,7 +200,7 @@ class FirebaseRepository(
             }.await()
         }
         // Keep the recycle-bin row until all of its related records have been removed.
-        references.chunked(MAX_BATCH_WRITE_COUNT).forEach { chunk ->
+        references.chunked(MAX_BATCH_WRITE_COUNT / 2).forEach { chunk ->
             db.runTransaction { transaction ->
                 check(transaction.get(customerRef).getBoolean("isDeleted") == true) {
                     "This customer is no longer in the recycle bin."
@@ -131,6 +218,10 @@ class FirebaseRepository(
                         row.id in transactionIds && row.getString("customerName").orEmpty().trim().equals(name.trim(), true) &&
                         row.getBoolean("legacyUnassigned") != true)
                 }) { "A transaction changed owners. Review the customer before retrying." }
+                writeTransactionRemovalActivities(transaction, chunk, parentTransactions)
+                if (customerRef in chunk) {
+                    transaction.set(activityCollection().document(), activityFields(LedgerAction.CUSTOMER_DELETED, name))
+                }
                 chunk.forEach { transaction.delete(it) }
             }.await()
         }
@@ -256,15 +347,11 @@ class FirebaseRepository(
             data["emiIndex"] = emiIndex
             data["emiTotal"] = emiTotal
         }
-        transactionsCollection().add(data).await()
+        addTransactionBatch(listOf(data), transactionName)
     }
 
     suspend fun addSplitTransactionsBatch(splits: List<Map<String, Any>>) {
-        val batch = db.batch()
-        splits.forEach { data ->
-            batch.set(transactionsCollection().document(), data)
-        }
-        batch.commit().await()
+        addTransactionBatch(splits)
     }
 
     /**
@@ -288,18 +375,43 @@ class FirebaseRepository(
             require(replacements.size >= 2 && matchingPrincipal == toPaise(current.getDouble("amount") ?: 0.0)) {
                 "The split amounts must add up to the original installment."
             }
-            replacements.forEach { (ref, data) -> transaction.set(ref, data) }
+            val createdAt = current.getTimestamp("createdAt")
+            val before = current.data.orEmpty()
+            val common = splits.first().filterKeys { it in setOf("transactionName", "transactionDate", "givenDate", "dueDate") }
+            val allocation = LedgerChange(
+                "Allocation",
+                "${current.getString("accountName").orEmpty()} ${activityMoney(current.getDouble("amount") ?: 0.0)}",
+                splits.joinToString(" + ") { "${it["accountName"]} ${activityMoney(it["amount"] as Number)}" }
+            )
+            transaction.set(activityCollection().document(), editActivity(
+                current, transactionChanges(before, before + common) + allocation
+            ))
+            replacements.forEach { (ref, data) ->
+                transaction.set(ref, if (createdAt == null) data else data + ("createdAt" to createdAt))
+            }
             transaction.delete(original)
         }.await()
     }
 
     suspend fun addEmiTransactionsBatch(instalments: List<Map<String, Any>>) {
-        // Firestore batch limit is 500 writes; EMI plans are well within that
+        val name = (instalments.firstOrNull()?.get("transactionName") as? String)?.substringBeforeLast(" — EMI ")
+        addTransactionBatch(instalments, name)
+    }
+
+    private suspend fun addTransactionBatch(rows: List<Map<String, Any>>, name: String? = null) {
+        if (rows.isEmpty()) return
         val batch = db.batch()
-        instalments.forEach { data ->
-            val ref = transactionsCollection().document()
-            batch.set(ref, data)
+        rows.forEach { data ->
+            batch.set(transactionsCollection().document(), data + ("createdAt" to FieldValue.serverTimestamp()))
         }
+        val first = rows.first()
+        batch.set(activityCollection().document(), activityFields(
+            LedgerAction.TRANSACTION_ADDED,
+            (first["customerName"] as? String).orEmpty(),
+            name ?: (first["transactionName"] as? String).orEmpty(),
+            rows.sumOf { (it["amount"] as Number).toDouble() },
+            rows.size
+        ))
         batch.commit().await()
     }
 
@@ -308,11 +420,7 @@ class FirebaseRepository(
      * transactionDate is computed from dueDate at read time, so no write needed for it.
      */
     suspend fun updateEmiDueDate(transactionIds: List<String>, dueDate: String) {
-        val batch = db.batch()
-        transactionIds.distinct().forEach { id ->
-            batch.update(transactionsCollection().document(id), "dueDate", dueDate)
-        }
-        batch.commit().await()
+        editTransactions(transactionIds, mapOf("dueDate" to dueDate))
     }
 
     suspend fun updateTransaction(
@@ -326,7 +434,8 @@ class FirebaseRepository(
         personName: String = "",
         dueDate: String = ""
     ) {
-        val data = mutableMapOf<String, Any?>(
+        require(amount.isFinite() && amount > 0.0)
+        val data = mutableMapOf<String, Any>(
             "transactionName" to transactionName,
             "accountId" to accountId,
             "accountName" to accountName,
@@ -340,20 +449,134 @@ class FirebaseRepository(
         if (personName.isNotBlank()) data["personName"] = personName
         else data["personName"] = FieldValue.delete()
 
-        @Suppress("UNCHECKED_CAST")
-        transactionsCollection()
-            .document(transactionId)
-            .set(data as Map<String, Any>, SetOptions.merge())
-            .await()
+        editTransactions(listOf(transactionId), data)
+    }
+
+    private fun editActivity(
+        row: DocumentSnapshot,
+        changes: List<LedgerChange>,
+        customerName: String? = null
+    ) =
+        activityFields(
+            LedgerAction.TRANSACTION_EDITED,
+            customerName ?: row.getString("customerName").orEmpty(),
+            row.getString("transactionName") ?: row.getString("name").orEmpty(),
+            row.getDouble("amount"),
+            changes = changes
+        ) + ("transactionId" to row.id)
+
+    private suspend fun editTransactions(ids: List<String>, fields: Map<String, Any>) {
+        if (ids.isEmpty()) return
+        val references = ids.distinct().map { transactionsCollection().document(it) }
+        fun changesFor(row: DocumentSnapshot): List<LedgerChange> {
+            val before = checkNotNull(row.data) { "The transaction was deleted." }
+            val amount = fields["amount"] as? Double
+            require(amount == null || amount >= (row.getDouble("partialPaidAmount") ?: 0.0)) {
+                "The payment exceeds the new transaction amount."
+            }
+            return transactionChanges(before, before + fields)
+        }
+
+        // Firestore transactions need a connection. Queue both writes together for cached offline edits.
+        val first = references.first().get().await()
+        if (first.metadata.isFromCache) {
+            val batch = db.batch()
+            val editedAt = Timestamp.now()
+            val cached = listOf(first) + references.drop(1).map { it.get(Source.CACHE).await() }
+            cached.forEach { row ->
+                val changes = changesFor(row)
+                if (changes.isNotEmpty()) {
+                    batch.update(row.reference, fields)
+                    batch.set(activityCollection().document(), editActivity(row, changes) + ("editedAt" to editedAt))
+                }
+            }
+            batch.commit().await()
+            return
+        }
+
+        db.runTransaction { transaction ->
+            val documents = references.map(transaction::get)
+            val edited = documents.map { row -> row to changesFor(row) }.filter { it.second.isNotEmpty() }
+            val names = edited.mapNotNull { (row) ->
+                row.getString("customerId")?.takeIf { it.isNotBlank() }
+            }.distinct().associateWith { id ->
+                transaction.get(customersCollection().document(id)).getString("name")
+            }
+            edited.forEach { (row, changes) ->
+                transaction.update(row.reference, fields)
+                transaction.set(activityCollection().document(), editActivity(row, changes, names[row.getString("customerId")]))
+            }
+        }.await()
     }
 
     suspend fun deleteTransactions(transactionIds: List<String>) {
-        transactionDeletionReferences(transactionIds).chunked(MAX_BATCH_WRITE_COUNT).forEach { chunk ->
-            val batch = db.batch()
-            chunk.forEach { batch.delete(it) }
-            batch.commit().await()
+        transactionDeletionReferences(transactionIds).chunked(MAX_BATCH_WRITE_COUNT / 2).forEach { chunk ->
+            db.runTransaction { transaction ->
+                val rows = chunk.filter { it.parent.id == "transactions" }.map(transaction::get)
+                writeTransactionRemovalActivities(transaction, chunk, rows)
+                chunk.forEach { transaction.delete(it) }
+            }.await()
         }
     }
+
+    private fun writeTransactionRemovalActivities(
+        transaction: Transaction,
+        deletedReferences: List<DocumentReference>,
+        rows: List<DocumentSnapshot>
+    ) {
+        rows.filter { it.exists() && it.reference in deletedReferences }.forEach { row ->
+            transaction.set(activityCollection().document(), activityFields(
+                LedgerAction.TRANSACTION_REMOVED,
+                row.getString("customerName").orEmpty(),
+                row.getString("transactionName") ?: row.getString("name").orEmpty(),
+                row.getDouble("amount")
+            ))
+        }
+    }
+
+    private fun activityFields(
+        action: LedgerAction,
+        customerName: String,
+        transactionName: String = "",
+        amount: Double? = null,
+        transactionCount: Int = 1,
+        changes: List<LedgerChange> = emptyList()
+    ) = mapOf(
+        "action" to action.name,
+        "customerName" to customerName,
+        "transactionName" to transactionName,
+        "amount" to amount,
+        "transactionCount" to transactionCount,
+        "changes" to changes.map {
+            mapOf("field" to it.field, "oldValue" to it.oldValue, "newValue" to it.newValue)
+        },
+        "occurredAt" to FieldValue.serverTimestamp()
+    )
+
+    suspend fun getActivityLog(): List<LedgerActivity> =
+        activityCollection().orderBy("occurredAt", Query.Direction.DESCENDING)
+            .get(Source.SERVER).await().documents.mapNotNull { document ->
+                val time = document.getTimestamp("editedAt") ?: document.getTimestamp("occurredAt") ?: return@mapNotNull null
+                val action = LedgerAction.entries.firstOrNull { it.name == document.getString("action") }
+                    ?: return@mapNotNull null
+                LedgerActivity(
+                    id = document.id,
+                    action = action,
+                    customerName = document.getString("customerName").orEmpty(),
+                    transactionName = document.getString("transactionName").orEmpty(),
+                    amount = document.getDouble("amount"),
+                    transactionCount = (document.getLong("transactionCount") ?: 1).toInt(),
+                    occurredAt = Instant.ofEpochSecond(time.seconds, time.nanoseconds.toLong()),
+                    changes = (document.get("changes") as? List<*>).orEmpty().mapNotNull { item ->
+                        val fields = item as? Map<*, *> ?: return@mapNotNull null
+                        LedgerChange(
+                            fields["field"] as? String ?: return@mapNotNull null,
+                            fields["oldValue"] as? String ?: return@mapNotNull null,
+                            fields["newValue"] as? String ?: return@mapNotNull null
+                        )
+                    }
+                )
+            }.sortedByDescending { it.occurredAt }
 
     suspend fun deleteTransaction(transactionId: String) {
         deleteTransactions(listOf(transactionId))
@@ -685,6 +908,7 @@ class FirebaseRepository(
                 )
             )
         }
+        val customerNames = customers.associate { it.id to it.fields["name"] }
         val accounts = accountsCollection().get(source).await().documents.map { document ->
             BackupRecord(
                 id = document.id,
@@ -716,7 +940,7 @@ class FirebaseRepository(
                     "accountId" to document.getString("accountId").orEmpty(),
                     "accountName" to document.getString("accountName").orEmpty(),
                     "accountType" to document.getString("accountType").orEmpty(),
-                    "customerName" to document.getString("customerName").orEmpty(),
+                    "customerName" to (customerNames[document.getString("customerId")] ?: document.getString("customerName").orEmpty()),
                     "legacyUnassigned" to (document.getBoolean("legacyUnassigned") == true),
                     "amount" to (document.getDouble("amount") ?: 0.0),
                     "transactionDate" to (
@@ -732,6 +956,7 @@ class FirebaseRepository(
                     "isSettled" to (document.getBoolean("isSettled") == true),
                     "settledDate" to document.getString("settledDate").orEmpty(),
                     "dueDate" to document.getString("dueDate").orEmpty(),
+                    "createdAt" to document.getTimestamp("createdAt"),
                     "partialPaidAmount" to (document.getDouble("partialPaidAmount") ?: 0.0),
                     "lastPartialPaymentDate" to document.getString("lastPartialPaymentDate").orEmpty(),
                     "emiGroupId" to document.getString("emiGroupId").orEmpty(),
@@ -760,7 +985,7 @@ class FirebaseRepository(
                 id = document.id,
                 fields = mapOf(
                     "customerId"   to document.getString("customerId").orEmpty(),
-                    "customerName" to document.getString("customerName").orEmpty(),
+                    "customerName" to (customerNames[document.getString("customerId")] ?: document.getString("customerName").orEmpty()),
                     "amount"       to (document.getDouble("amount") ?: 0.0),
                     "type"         to document.getString("type").orEmpty(),
                     "note"         to document.getString("note").orEmpty(),
@@ -797,7 +1022,10 @@ class FirebaseRepository(
             transactions = transactions,
             payments = payments,
             savings = savings,
-            transactionHistory = history
+            transactionHistory = history,
+            activityLog = activityCollection().get(source).await().documents.map {
+                BackupRecord(it.id, it.data.orEmpty())
+            }
         )
     }
 
@@ -916,6 +1144,9 @@ class FirebaseRepository(
                 history.transfers.forEach { record ->
                     add(PendingWrite(transferRecords.document(record.id), record.fields))
                 }
+            }
+            payload.activityLog.forEach { record ->
+                add(PendingWrite(activityCollection().document(record.id), record.fields))
             }
         }
     }
@@ -1080,7 +1311,10 @@ class FirebaseRepository(
                         splitGroupId = transaction.getString("splitGroupId").orEmpty(),
                         emiGroupId = transaction.getString("emiGroupId").orEmpty(),
                         emiIndex = (transaction.getLong("emiIndex") ?: 0L).toInt(),
-                        emiTotal = (transaction.getLong("emiTotal") ?: 0L).toInt()
+                        emiTotal = (transaction.getLong("emiTotal") ?: 0L).toInt(),
+                        createdAt = transaction.getTimestamp("createdAt")?.let {
+                            Instant.ofEpochSecond(it.seconds, it.nanoseconds.toLong())
+                        }
                     )
                 )
             }
@@ -1203,6 +1437,8 @@ class FirebaseRepository(
 
     private fun transactionsCollection() = userRoot()
         .collection("transactions")
+
+    private fun activityCollection() = userRoot().collection("activityLog")
 
     private fun paymentsCollection() = userRoot()
         .collection("payments")

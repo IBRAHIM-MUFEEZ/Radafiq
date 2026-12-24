@@ -11,7 +11,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.IndianAccountCatalog
 import com.radafiq.viewmodel.MainViewModel
@@ -21,9 +20,10 @@ import java.time.LocalDate
 @Composable
 fun AddPaymentScreen(
     selectedAccountIds: Set<String>,
+    vm: MainViewModel,
     onNavigateBack: () -> Unit = {}
 ) {
-    val vm: MainViewModel = viewModel()
+    val accountUsage by vm.accountUsage.collectAsState()
     val confirmation = rememberOperationConfirmation()
     val availableKinds = remember(selectedAccountIds) {
         IndianAccountCatalog.availableKinds(selectedAccountIds)
@@ -109,6 +109,7 @@ fun AddPaymentScreen(
                             },
                             selectedOption = selectedAccount,
                             options = accountOptions,
+                            accountUsage = accountUsage,
                             onOptionSelected = { selectedAccountId = it.id },
                             modifier = Modifier
                                 .fillMaxWidth()
