@@ -16,7 +16,6 @@ import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
 import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.SavingsEntry
-import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.LedgerActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -175,7 +174,37 @@ internal class StatementGenerator(
     ): Result<List<Uri>> {
         return withContext(Dispatchers.IO) {
             runCatching {
-                val rows = statementRows(customer.transactions, includeSettled)
+                val transactions = customer.transactions.map { transaction ->
+                    val description = if (transaction.isEmi) {
+                        transaction.name.substringBefore(" — EMI ")
+                    } else {
+                        transaction.name
+                    }.trim()
+                    // Older records can use the settlement destination as their description.
+                    if (description.isBlank() || listOf(transaction.accountName, transaction.personName, transaction.accountId)
+                            .any { description.equals(it.trim(), ignoreCase = true) }) {
+                        transaction.copy(name = if (transaction.isEmi) "Installment" else "Transaction")
+                    } else {
+                        transaction
+                    }
+                }
+                val rows = statementRows(transactions, includeSettled)
+                val installments = if (includeEmiDetails) transactions.filter { it.isEmi } else emptyList()
+                val history = if (includeSettlementHistory && !settlementHistory.isNullOrEmpty()) {
+                    val transactionsById = transactions.associateBy { it.id }
+                    settlementHistory.sortedByDescending { it.timestamp }.map { entry ->
+                        entry.copy(transactionName = transactionsById[entry.base.transactionId]?.name ?: "Transaction")
+                    }
+                } else emptyList()
+                val savings = if (includeSavingsDetails) {
+                    (savingsEntries ?: customer.savingsEntries).map { entry ->
+                        if (entry.note.trim().equals(entry.bankAccountName.trim(), ignoreCase = true)) {
+                            entry.copy(note = "")
+                        } else {
+                            entry
+                        }
+                    }
+                } else emptyList()
                 if (format == StatementFormat.PNG) {
                     return@runCatching StatementImageRenderer(
                         context, statementStyle, imageViewport ?: StatementImageViewport.from(context)
@@ -183,9 +212,9 @@ internal class StatementGenerator(
                         customer = customer,
                         rows = rows,
                         includeSettled = includeSettled,
-                        installments = if (includeEmiDetails) customer.transactions.filter { it.isEmi }.sortedBy { it.transactionDate } else emptyList(),
-                        history = if (includeSettlementHistory) settlementHistory.orEmpty().sortedByDescending { it.timestamp } else emptyList(),
-                        savings = if (includeSavingsDetails) savingsEntries ?: customer.savingsEntries else emptyList()
+                        installments = installments.sortedBy { it.transactionDate },
+                        history = history,
+                        savings = savings
                     )
                 }
                 val regular = statementStyle.body
@@ -246,15 +275,14 @@ internal class StatementGenerator(
                 }
 
                 // EMI schedule
-                val emiTransactions = customer.transactions.filter { it.isEmi }
-                if (includeEmiDetails && emiTransactions.isNotEmpty()) {
+                if (installments.isNotEmpty()) {
                     yPosition = drawEmiSchedule(
-                        canvas, emiTransactions, pageWidth, pageHeight, yPosition + 16, regular, bold, ::nextPage
+                        canvas, installments, pageWidth, pageHeight, yPosition + 16, regular, bold, ::nextPage
                     )
                 }
 
                 // Settlement history
-                if (includeSettlementHistory && !settlementHistory.isNullOrEmpty()) {
+                if (history.isNotEmpty()) {
                     yPosition += 12
                     if (yPosition > pageHeight - 160) {
                         nextPage()
@@ -263,14 +291,13 @@ internal class StatementGenerator(
                     yPosition = drawSectionHeader(canvas, "Settlement History", pageWidth, yPosition, bold)
                     yPosition += 8
 
-                    val sortedHistory = settlementHistory.sortedByDescending { it.timestamp }
                     // Hoisted paints for settlement history rows
                     val shRowFillPaint = Paint().apply { color = statementStyle.surface }
                     val shDatePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = bold; color = statementStyle.mutedText }
                     val shNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 10f; typeface = bold; color = statementStyle.text }
                     val shLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 8f; typeface = regular; color = statementStyle.mutedText }
                     val shSepPaint = Paint().apply { strokeWidth = 0.5f; color = statementStyle.outline }
-                    for (entry in sortedHistory) {
+                    for (entry in history) {
                         if (yPosition > pageHeight - 90) {
                             nextPage()
                             yPosition = 40
@@ -281,14 +308,13 @@ internal class StatementGenerator(
                 }
 
                 // Savings details
-                val effectiveSavings = savingsEntries ?: customer.savingsEntries
-                if (includeSavingsDetails && effectiveSavings.isNotEmpty()) {
+                if (savings.isNotEmpty()) {
                     yPosition += 12
                     if (yPosition > pageHeight - 180) {
                         nextPage()
                         yPosition = 40
                     }
-                    drawSavingsSection(canvas, effectiveSavings, pageWidth, pageHeight, yPosition, regular, bold, ::nextPage)
+                    drawSavingsSection(canvas, savings, pageWidth, pageHeight, yPosition, regular, bold, ::nextPage)
                 }
 
                 drawFooter(canvas, pageNumber, pageHeight, generatedByName, regular)

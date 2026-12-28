@@ -1,14 +1,16 @@
 package com.radafiq.data.backup
 
 import java.io.BufferedReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.ProtocolException
 import java.net.URL
 import java.net.URLEncoder
 import org.json.JSONArray
 import org.json.JSONObject
 
-class DriveBackupRepository {
+class DriveBackupRepository internal constructor(
+    private val connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
+) {
     fun uploadBackup(accessToken: String, backupJson: String): Result<Unit> {
         return runCatching {
             val existingFileId = findBackupFileId(accessToken)
@@ -22,15 +24,15 @@ class DriveBackupRepository {
                 }
             }
 
-            val requestBody = buildString {
+            val prefix = buildString {
                 append("--").append(boundary).append("\r\n")
                 append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
                 append(metadata.toString()).append("\r\n")
                 append("--").append(boundary).append("\r\n")
                 append("Content-Type: ").append(BACKUP_MIME_TYPE).append("\r\n\r\n")
-                append(backupJson).append("\r\n")
-                append("--").append(boundary).append("--")
-            }
+            }.toByteArray(Charsets.UTF_8)
+            val body = backupJson.toByteArray(Charsets.UTF_8)
+            val suffix = "\r\n--$boundary--".toByteArray(Charsets.UTF_8)
 
             val endpoint = if (existingFileId.isNullOrBlank()) {
                 "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
@@ -46,11 +48,11 @@ class DriveBackupRepository {
             )
 
             try {
+                connection.setFixedLengthStreamingMode(prefix.size.toLong() + body.size + suffix.size)
                 connection.outputStream.use { output ->
-                    OutputStreamWriter(output, Charsets.UTF_8).use { writer ->
-                        writer.write(requestBody)
-                        writer.flush()
-                    }
+                    output.write(prefix)
+                    output.write(body)
+                    output.write(suffix)
                 }
                 ensureSuccess(connection)
             } finally {
@@ -106,8 +108,14 @@ class DriveBackupRepository {
         method: String,
         contentType: String? = null
     ): HttpURLConnection {
-        return (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
+        return connect(URL(url)).apply {
+            try {
+                requestMethod = method
+            } catch (error: ProtocolException) {
+                if (method != "PATCH") throw error
+                requestMethod = "POST"
+                setRequestProperty("X-HTTP-Method-Override", "PATCH")
+            }
             connectTimeout = 20_000   // 20s to establish connection
             readTimeout    = 30_000   // 30s to read response
             setRequestProperty("Authorization", "Bearer $accessToken")

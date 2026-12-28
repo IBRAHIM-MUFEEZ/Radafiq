@@ -14,6 +14,7 @@ import com.radafiq.data.backup.StatementGenerator
 import com.radafiq.data.backup.StatementImageViewport
 import com.radafiq.data.backup.StatementStyle
 import com.radafiq.data.models.AccountKind
+import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
 import com.radafiq.data.models.LedgerAction
@@ -21,6 +22,7 @@ import com.radafiq.data.models.LedgerActivity
 import com.radafiq.data.models.LedgerChange
 import com.radafiq.data.models.SavingsEntry
 import com.radafiq.data.models.SavingsType
+import com.radafiq.data.models.SettlementHistoryEntry
 import com.radafiq.ui.statementShareIntent
 import java.time.Instant
 import java.time.ZoneOffset
@@ -59,11 +61,30 @@ class StatementSharingTest {
     }
 
     @Test
+    fun activityLogExportsTransferDetailsInThePdf() = runBlocking {
+        val entry = LedgerActivity(
+            id = "transfer", action = LedgerAction.TRANSACTION_TRANSFERRED, customerName = "Ravi",
+            transactionName = "Transfer fixture", amount = 2500.0, transactionCount = 2,
+            occurredAt = Instant.parse("2026-12-24T06:31:15Z"),
+            fromCustomerName = "Meera", toCustomerName = "Ravi"
+        )
+        val uri = generator(Color.BLACK, Color.WHITE).generateActivityLog(listOf(entry), ZoneOffset.UTC).getOrThrow().single()
+        try {
+            val descriptor = requireNotNull(context.contentResolver.openFileDescriptor(uri, "r"))
+            PdfRenderer(descriptor).use { assertEquals(1, it.pageCount) }
+            saveFixture(uri, "activity-transfer.pdf")
+        } finally {
+            deleteExport(uri)
+        }
+    }
+
+    @Test
     fun sharesOneLosslessLightPageThroughTheAndroidSharesheet() {
         runBlocking {
             val pages = generator(Color.WHITE, Color.BLACK).generateStatement(
                 customer = customer(),
-                format = StatementFormat.PNG
+                format = StatementFormat.PNG,
+                includeSettled = false
             ).getOrThrow()
 
             try {
@@ -113,6 +134,93 @@ class StatementSharingTest {
                 } finally {
                     images.forEach(::deleteExport)
                 }
+            } finally {
+                deleteExport(pdf)
+            }
+        }
+    }
+
+    @Test
+    fun sharedStatementsHideSettlementDestinations() = runBlocking {
+        val customer = customer()
+        val purchase = customer.transactions.first()
+        val legacyCardPurchase = customer.transactions.last().copy(
+            name = "Private Card", accountName = "Private Card", partialPaidAmount = 500.0
+        )
+        val personPurchase = purchase.copy(
+            id = "person-purchase", name = "private PERSON", accountId = "person",
+            accountName = "Private Recipient", accountKind = AccountKind.PERSON, personName = "Private Person"
+        )
+        val emi = purchase.copy(
+            id = "emi-purchase", name = "Private EMI Card — EMI 1/2",
+            accountName = "Private EMI Card", emiGroupId = "emi", emiIndex = 1, emiTotal = 2
+        )
+        val savings = SavingsEntry(
+            id = "deposit", customerId = customer.id, customerName = customer.name,
+            amount = 100.0, type = SavingsType.DEPOSIT, date = "2026-01-10",
+            bankAccountId = "savings-bank", bankAccountName = "Private Savings Bank"
+        )
+        val input = customer.copy(
+            transactions = listOf(
+                purchase.copy(accountId = "bank", accountName = "Private Bank", accountKind = AccountKind.BANK_ACCOUNT),
+                legacyCardPurchase,
+                personPurchase,
+                emi
+            ),
+            savingsEntries = listOf(savings, savings.copy(id = "noted-deposit", note = "Travel fund"))
+        )
+        val history = CustomerSettlementEntry(
+            SettlementHistoryEntry(
+                id = "partial", transactionId = legacyCardPurchase.id, customerId = customer.id,
+                type = "partial", amount = 500.0, previousPartialPaid = 0.0, newPartialPaid = 500.0,
+                previousIsSettled = false, newIsSettled = false, date = "2026-01-11"
+            ),
+            transactionName = legacyCardPurchase.name
+        )
+        val expectedNames = listOf(purchase.name, "Transaction", "Transaction", "Installment")
+        val withoutDestinations = input.copy(
+            transactions = input.transactions.zip(expectedNames) { transaction, name ->
+                transaction.copy(
+                    name = name, accountId = "", accountName = "", accountKind = AccountKind.BANK_ACCOUNT, personName = ""
+                )
+            },
+            savingsEntries = input.savingsEntries.map { it.copy(bankAccountId = "", bankAccountName = "") }
+        )
+        for ((variant, colors) in listOf("light" to (Color.WHITE to Color.BLACK), "dark" to (Color.BLACK to Color.WHITE))) {
+            val generator = generator(colors.first, colors.second)
+            val images = generator.generateStatement(
+                input, format = StatementFormat.PNG, settlementHistory = listOf(history)
+            ).getOrThrow()
+            try {
+                val expected = generator.generateStatement(
+                    withoutDestinations, format = StatementFormat.PNG,
+                    settlementHistory = listOf(history.copy(transactionName = "Transaction"))
+                ).getOrThrow()
+                try {
+                    assertEquals(expected.size, images.size)
+                    images.zip(expected).forEach { (actualPage, expectedPage) ->
+                        val resolver = context.contentResolver
+                        val actualBitmap = resolver.openInputStream(actualPage).use { BitmapFactory.decodeStream(it) }
+                        val expectedBitmap = resolver.openInputStream(expectedPage).use { BitmapFactory.decodeStream(it) }
+                        try {
+                            assertTrue("$variant export exposes the settlement destination", actualBitmap.sameAs(expectedBitmap))
+                        } finally {
+                            actualBitmap.recycle()
+                            expectedBitmap.recycle()
+                        }
+                    }
+                } finally {
+                    expected.forEach(::deleteExport)
+                }
+            } finally {
+                images.forEach(::deleteExport)
+            }
+            val pdf = generator.generateStatement(input, settlementHistory = listOf(history)).getOrThrow().single()
+            try {
+                context.contentResolver.openFileDescriptor(pdf, "r")!!.use { descriptor ->
+                    PdfRenderer(descriptor).use { assertTrue(it.pageCount > 0) }
+                }
+                saveFixture(pdf, "statement-private-$variant.pdf")
             } finally {
                 deleteExport(pdf)
             }
@@ -202,7 +310,7 @@ class StatementSharingTest {
                 accountName = "Credit card",
                 accountKind = AccountKind.CREDIT_CARD,
                 amount = amount,
-                _transactionDate = "2026-01-10"
+                _transactionDate = if (index == 0) "2026-01-10" else "2026-01-11"
             )
         }
         val savings = if (includeLongSections) {

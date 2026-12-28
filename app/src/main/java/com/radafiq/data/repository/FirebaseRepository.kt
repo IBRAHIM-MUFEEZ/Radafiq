@@ -12,6 +12,7 @@ import com.radafiq.data.models.FirestoreBackupPayload
 import com.radafiq.data.models.IndianAccountCatalog
 import com.radafiq.data.models.LedgerAction
 import com.radafiq.data.models.LedgerActivity
+import com.radafiq.data.models.LedgerActivityDestination
 import com.radafiq.data.models.LedgerChange
 import com.radafiq.data.models.activityMoney
 import com.radafiq.data.models.transactionChanges
@@ -26,7 +27,9 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.Transaction
@@ -39,6 +42,14 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
+
+enum class LedgerCloudState(val label: String) {
+    CONNECTING("Connecting to cloud…"),
+    CACHED("Showing cached ledger"),
+    PENDING("Ledger changes awaiting cloud confirmation"),
+    CURRENT("Ledger up to date in cloud"),
+    ERROR("Cloud updates paused. Tap sync to retry.")
+}
 
 class FirebaseRepository(
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
@@ -286,10 +297,11 @@ class FirebaseRepository(
         db.runTransaction { transaction ->
             val documents = refs.map { (ref, history) -> transaction.get(ref) to history }
             check(documents.all { (document) -> document.exists() }) { "A transaction was deleted." }
-            documents.forEach { (document, history) ->
-                if ((document.getBoolean("isSettled") == true) != isSettled) {
-                    writeSettlement(transaction, document, history, isSettled, date)
-                }
+            val changed = documents.filter { (document) -> (document.getBoolean("isSettled") == true) != isSettled }
+            check(changed.size <= MAX_BATCH_WRITE_COUNT / 3) { "Select fewer transactions to update together." }
+            val storedAccounts = storedActivityAccounts(transaction, changed.map { it.first })
+            changed.forEach { (document, history) ->
+                writeSettlement(transaction, document, history, isSettled, date, storedAccounts)
             }
         }.await()
     }
@@ -299,7 +311,8 @@ class FirebaseRepository(
         document: DocumentSnapshot,
         historyRef: DocumentReference,
         isSettled: Boolean,
-        date: String
+        date: String,
+        storedAccounts: Set<String>
     ) {
         val paid = document.getDouble("partialPaidAmount") ?: 0.0
         transaction.update(document.reference, mapOf(
@@ -310,6 +323,10 @@ class FirebaseRepository(
             document, if (isSettled) "settled" else "unsettled",
             document.getDouble("amount") ?: 0.0, paid, paid, isSettled, date
         ))
+        val remaining = ((document.getDouble("amount") ?: 0.0) - paid).coerceAtLeast(0.0)
+        writeSettlementActivity(transaction, document, historyRef,
+            if (isSettled) LedgerAction.TRANSACTION_SETTLED else LedgerAction.TRANSACTION_REOPENED,
+            if (isSettled) toPaise(remaining) / 100.0 else null, date, storedAccounts)
     }
 
     suspend fun addTransaction(
@@ -384,7 +401,8 @@ class FirebaseRepository(
                 splits.joinToString(" + ") { "${it["accountName"]} ${activityMoney(it["amount"] as Number)}" }
             )
             transaction.set(activityCollection().document(), editActivity(
-                current, transactionChanges(before, before + common) + allocation
+                current, transactionChanges(before, before + common) + allocation,
+                transactionIds = replacements.map { it.first.id }
             ))
             replacements.forEach { (ref, data) ->
                 transaction.set(ref, if (createdAt == null) data else data + ("createdAt" to createdAt))
@@ -401,8 +419,10 @@ class FirebaseRepository(
     private suspend fun addTransactionBatch(rows: List<Map<String, Any>>, name: String? = null) {
         if (rows.isEmpty()) return
         val batch = db.batch()
-        rows.forEach { data ->
-            batch.set(transactionsCollection().document(), data + ("createdAt" to FieldValue.serverTimestamp()))
+        val ids = rows.map { data ->
+            val ref = transactionsCollection().document()
+            batch.set(ref, data + ("createdAt" to FieldValue.serverTimestamp()))
+            ref.id
         }
         val first = rows.first()
         batch.set(activityCollection().document(), activityFields(
@@ -410,7 +430,9 @@ class FirebaseRepository(
             (first["customerName"] as? String).orEmpty(),
             name ?: (first["transactionName"] as? String).orEmpty(),
             rows.sumOf { (it["amount"] as Number).toDouble() },
-            rows.size
+            rows.size,
+            customerId = (first["customerId"] as? String).orEmpty(),
+            transactionIds = ids
         ))
         batch.commit().await()
     }
@@ -455,14 +477,17 @@ class FirebaseRepository(
     private fun editActivity(
         row: DocumentSnapshot,
         changes: List<LedgerChange>,
-        customerName: String? = null
+        customerName: String? = null,
+        transactionIds: List<String> = listOf(row.id)
     ) =
         activityFields(
             LedgerAction.TRANSACTION_EDITED,
             customerName ?: row.getString("customerName").orEmpty(),
             row.getString("transactionName") ?: row.getString("name").orEmpty(),
             row.getDouble("amount"),
-            changes = changes
+            changes = changes,
+            customerId = row.getString("customerId").orEmpty(),
+            transactionIds = transactionIds
         ) + ("transactionId" to row.id)
 
     private suspend fun editTransactions(ids: List<String>, fields: Map<String, Any>) {
@@ -529,7 +554,9 @@ class FirebaseRepository(
                 LedgerAction.TRANSACTION_REMOVED,
                 row.getString("customerName").orEmpty(),
                 row.getString("transactionName") ?: row.getString("name").orEmpty(),
-                row.getDouble("amount")
+                row.getDouble("amount"),
+                customerId = row.getString("customerId").orEmpty(),
+                transactionIds = listOf(row.id)
             ))
         }
     }
@@ -540,13 +567,17 @@ class FirebaseRepository(
         transactionName: String = "",
         amount: Double? = null,
         transactionCount: Int = 1,
-        changes: List<LedgerChange> = emptyList()
+        changes: List<LedgerChange> = emptyList(),
+        customerId: String = "",
+        transactionIds: List<String> = emptyList()
     ) = mapOf(
         "action" to action.name,
         "customerName" to customerName,
+        "customerId" to customerId,
         "transactionName" to transactionName,
         "amount" to amount,
         "transactionCount" to transactionCount,
+        "transactionIds" to transactionIds,
         "changes" to changes.map {
             mapOf("field" to it.field, "oldValue" to it.oldValue, "newValue" to it.newValue)
         },
@@ -567,6 +598,16 @@ class FirebaseRepository(
                     amount = document.getDouble("amount"),
                     transactionCount = (document.getLong("transactionCount") ?: 1).toInt(),
                     occurredAt = Instant.ofEpochSecond(time.seconds, time.nanoseconds.toLong()),
+                    transactionIds = (document.get("transactionIds") as? List<*>).orEmpty().filterIsInstance<String>()
+                        .ifEmpty { listOfNotNull(document.getString("transactionId")?.takeIf(String::isNotBlank)) },
+                    customerId = document.getString("customerId").orEmpty(),
+                    accountId = document.getString("accountId").orEmpty(),
+                    accountName = document.getString("accountName").orEmpty(),
+                    paymentDate = document.getString("paymentDate").orEmpty(),
+                    amountSettled = document.getDouble("amountSettled"),
+                    accountWasStored = document.getBoolean("accountWasStored") == true,
+                    fromCustomerName = document.getString("fromCustomerName").orEmpty(),
+                    toCustomerName = document.getString("toCustomerName").orEmpty(),
                     changes = (document.get("changes") as? List<*>).orEmpty().mapNotNull { item ->
                         val fields = item as? Map<*, *> ?: return@mapNotNull null
                         LedgerChange(
@@ -577,6 +618,47 @@ class FirebaseRepository(
                     }
                 )
             }.sortedByDescending { it.occurredAt }
+
+    suspend fun resolveActivityTransaction(
+        activity: LedgerActivity, legacyOwners: Map<String, String> = emptyMap()
+    ): LedgerActivityDestination {
+        val ids = activity.transactionIds.distinct().filter { it.isNotBlank() && '/' !in it }
+        var row: DocumentSnapshot? = null
+        for (chunk in ids.chunked(12)) {
+            row = coroutineScope {
+                chunk.map { id ->
+                    async { transactionsCollection().document(id).get(Source.SERVER).await() }
+                }.awaitAll().firstOrNull { it.exists() }
+            }
+            if (row != null) break
+        }
+        val customerId = if (row == null) activity.customerId else
+            row.getString("customerId").orEmpty().ifBlank { legacyOwners[row.id].orEmpty() }
+        if (customerId.isNotBlank() && '/' !in customerId) {
+            val customer = customersCollection().document(customerId).get(Source.SERVER).await()
+            if (!customer.exists() || customer.getBoolean("isDeleted") == true) {
+                return LedgerActivityDestination.Unavailable("This customer account has been deleted.")
+            }
+        }
+        val accountId = row?.getString("accountId") ?: activity.accountId
+        if (accountId.isNotBlank() && '/' !in accountId) {
+            val account = accountsCollection().document(accountId).get(Source.SERVER).await()
+            if (account.getBoolean("isDeleted") == true ||
+                (accountId == activity.accountId && activity.accountWasStored && !account.exists())) {
+                return LedgerActivityDestination.Unavailable("This account has been deleted.")
+            }
+        }
+        return when {
+            row == null -> LedgerActivityDestination.Unavailable(
+                if (ids.isEmpty() && activity.action != LedgerAction.TRANSACTION_REMOVED)
+                    "This older activity entry has no saved transaction link."
+                else "This transaction has been deleted."
+            )
+            customerId.isBlank() || '/' in customerId ->
+                LedgerActivityDestination.Unavailable("This transaction is no longer linked to an active customer.")
+            else -> LedgerActivityDestination.Transaction(customerId, row.id, row.getBoolean("isSettled") == true)
+        }
+    }
 
     suspend fun deleteTransaction(transactionId: String) {
         deleteTransactions(listOf(transactionId))
@@ -593,68 +675,94 @@ class FirebaseRepository(
             }
         }
 
-    /**
-     * Transfer a transaction (and its split/EMI group siblings) from one customer to another.
-     * Only updates customerId and customerName — preserves amount, date, account, settlement,
-     * partial payments, and all other fields.
-     *
-     * @param oldCustomerId Current owner of the transaction (passed from ViewModel, no re-fetch).
-     * @param oldCustomerName Current owner name.
-     */
     suspend fun transferTransaction(
         transactionId: String,
         newCustomerId: String,
         newCustomerName: String,
         oldCustomerId: String,
-        oldCustomerName: String,
-        splitGroupId: String = "",
-        emiGroupId: String = ""
+        oldCustomerName: String
     ) {
-        val refsToUpdate = mutableSetOf(transactionId)
-
-        // Query split-group and EMI-group siblings in parallel (independent reads)
-        coroutineScope {
-            val splitDeferred = if (splitGroupId.isNotBlank()) async {
-                transactionsCollection()
-                    .whereEqualTo("splitGroupId", splitGroupId)
-                    .get()
-                    .await()
-            } else null
-
-            val emiDeferred = if (emiGroupId.isNotBlank()) async {
-                transactionsCollection()
-                    .whereEqualTo("emiGroupId", emiGroupId)
-                    .get()
-                    .await()
-            } else null
-
-            splitDeferred?.await()?.documents?.forEach { refsToUpdate.add(it.id) }
-            emiDeferred?.await()?.documents?.forEach { refsToUpdate.add(it.id) }
+        if (oldCustomerId == newCustomerId) return
+        val transactions = transactionsCollection()
+        val original = transactions.document(transactionId).get().await()
+        check(original.exists()) { "This transaction has been deleted." }
+        val groups = listOf("splitGroupId", "emiGroupId").associateWith { original.getString(it).orEmpty() }
+        val siblings = coroutineScope {
+            groups.filterValues { it.isNotBlank() }.map { (field, id) ->
+                async { transactions.whereEqualTo(field, id).get().await().documents }
+            }.awaitAll().flatten()
         }
+        val references = (listOf(original) + siblings).distinctBy { it.id }.map { it.reference }
+        check(references.size * 2 < MAX_BATCH_WRITE_COUNT) { "This transfer has too many entries." }
 
-        val batch = db.batch()
-        refsToUpdate.forEach { id ->
-            batch.update(
-                transactionsCollection().document(id),
-                mapOf("customerId" to newCustomerId, "customerName" to newCustomerName)
+        val source = customersCollection().document(oldCustomerId)
+        val destination = customersCollection().document(newCustomerId)
+        val activity = activityCollection().document()
+        val requestedAt = Timestamp.now()
+
+        fun applyTransfer(
+            rows: List<DocumentSnapshot>, from: DocumentSnapshot?, to: DocumentSnapshot, occurredAt: Any,
+            move: (DocumentReference, Map<String, Any>) -> Unit,
+            record: (DocumentReference, Map<String, Any?>) -> Unit
+        ) {
+            check(to.exists() && to.getBoolean("isDeleted") != true) { "The destination customer is no longer active." }
+            val first = rows.first()
+            check(rows.all { it.exists() } && groups.all { (field, id) -> first.getString(field).orEmpty() == id }) {
+                "The transaction changed. Reopen it before transferring."
+            }
+            if (rows.all { it.getString("customerId") == newCustomerId }) return
+            val fromName = from?.getString("name") ?: oldCustomerName.ifBlank { first.getString("customerName").orEmpty() }
+            val toName = to.getString("name") ?: newCustomerName
+            check(rows.all { row ->
+                val owner = row.getString("customerId").orEmpty()
+                owner == oldCustomerId || (owner.isBlank() && row.getBoolean("legacyUnassigned") != true &&
+                    row.getString("customerName").orEmpty().trim().equals(fromName.trim(), ignoreCase = true))
+            }) { "A transaction changed owners. Reopen it before transferring." }
+
+            val ids = rows.map { it.id }
+            val history = mapOf(
+                "fromCustomerId" to oldCustomerId, "fromCustomerName" to fromName,
+                "toCustomerId" to newCustomerId, "toCustomerName" to toName,
+                "transactionIds" to ids, "timestamp" to occurredAt
             )
-        }
-
-        // Record transfer history under ALL sibling transaction IDs in the same batch
-        // so clicking "View Transfer History" on any sibling shows the same data.
-        refsToUpdate.forEach { id ->
-            val ref = transferHistoryCollection(id).document()
-            batch.set(ref, mapOf(
-                "fromCustomerId" to oldCustomerId,
-                "fromCustomerName" to oldCustomerName,
-                "toCustomerId" to newCustomerId,
-                "toCustomerName" to newCustomerName,
-                "transactionIds" to refsToUpdate.toList(),
-                "timestamp" to FieldValue.serverTimestamp()
+            val fields = mapOf("customerId" to newCustomerId, "customerName" to toName)
+            rows.forEach { row ->
+                move(row.reference, fields)
+                record(transferHistoryCollection(row.id).document(activity.id), history)
+            }
+            record(activity, activityFields(
+                LedgerAction.TRANSACTION_TRANSFERRED,
+                customerName = toName,
+                transactionName = first.getString("transactionName") ?: first.getString("name").orEmpty(),
+                amount = rows.sumOf { it.getDouble("amount") ?: 0.0 },
+                transactionCount = ids.size,
+                customerId = newCustomerId,
+                transactionIds = ids
+            ) + mapOf(
+                "fromCustomerId" to oldCustomerId, "fromCustomerName" to fromName,
+                "toCustomerId" to newCustomerId, "toCustomerName" to toName,
+                "occurredAt" to occurredAt
             ))
         }
 
-        batch.commit().await()
+        if (original.metadata.isFromCache) {
+            val rows = (listOf(original) + siblings).distinctBy { it.id }
+            val from = source.get(Source.CACHE).await()
+            val to = destination.get(Source.CACHE).await()
+            // Queue the ownership changes and both histories together when offline.
+            val batch = db.batch()
+            applyTransfer(rows, from, to, requestedAt, { ref, fields -> batch.update(ref, fields) },
+                { ref, fields -> batch.set(ref, fields) })
+            batch.commit().await()
+        } else {
+            db.runTransaction { transaction ->
+                val rows = references.map(transaction::get)
+                val from = transaction.get(source)
+                val to = transaction.get(destination)
+                applyTransfer(rows, from, to, FieldValue.serverTimestamp(), { ref, fields -> transaction.update(ref, fields) },
+                    { ref, fields -> transaction.set(ref, fields) })
+            }.await()
+        }
     }
 
     suspend fun addPartialPayment(transactionId: String, amount: Double, date: String) {
@@ -670,7 +778,9 @@ class FirebaseRepository(
             val due = toPaise(current.getDouble("amount") ?: 0.0) -
                 toPaise(current.getDouble("partialPaidAmount") ?: 0.0)
             require(amountPaise <= due) { "The amount exceeds the current balance." }
-            writePartialPayment(transaction, current, historyRef, amountPaise, date)
+            val storedAccounts = storedActivityAccounts(transaction, listOf(current))
+            if (amountPaise == due) writeSettlement(transaction, current, historyRef, true, date, storedAccounts)
+            else writePartialPayment(transaction, current, historyRef, amountPaise, date, storedAccounts)
         }.await()
     }
 
@@ -689,6 +799,7 @@ class FirebaseRepository(
         db.runTransaction { transaction ->
             // Read all candidate rows before scheduling writes. Firestore can retry on concurrent edits.
             val candidates = transactionRefs.map { (ref, history) -> transaction.get(ref) to history }
+            val storedAccounts = storedActivityAccounts(transaction, candidates.map { it.first })
             var remaining = amountPaise
             var applied = 0
             for ((current, historyRef) in candidates) {
@@ -701,12 +812,12 @@ class FirebaseRepository(
                 val due = toPaise(current.getDouble("amount") ?: 0.0) -
                     toPaise(current.getDouble("partialPaidAmount") ?: 0.0)
                 if (due <= 0) continue
-                check(++applied <= MAX_BATCH_WRITE_COUNT / 2) {
+                check(++applied <= MAX_BATCH_WRITE_COUNT / 3) {
                     "This payment covers too many transactions. Record a smaller payment."
                 }
                 val allocated = minOf(remaining, due)
-                if (allocated == due) writeSettlement(transaction, current, historyRef, true, date)
-                else writePartialPayment(transaction, current, historyRef, allocated, date)
+                if (allocated == due) writeSettlement(transaction, current, historyRef, true, date, storedAccounts)
+                else writePartialPayment(transaction, current, historyRef, allocated, date, storedAccounts)
                 remaining -= allocated
             }
             check(remaining == 0L) { "The outstanding balance changed. Review it and try again." }
@@ -718,7 +829,8 @@ class FirebaseRepository(
         document: DocumentSnapshot,
         historyRef: DocumentReference,
         amountPaise: Long,
-        date: String
+        date: String,
+        storedAccounts: Set<String>
     ) {
         val previousPaise = toPaise(document.getDouble("partialPaidAmount") ?: 0.0)
         val newPaid = (previousPaise + amountPaise) / 100.0
@@ -729,6 +841,35 @@ class FirebaseRepository(
         transaction.set(historyRef, settlementHistoryFields(
             document, "partial", amountPaise / 100.0, previousPaise / 100.0,
             newPaid, false, date
+        ))
+        writeSettlementActivity(transaction, document, historyRef, LedgerAction.TRANSACTION_PARTIALLY_SETTLED,
+            amountPaise / 100.0, date, storedAccounts)
+    }
+
+    private fun storedActivityAccounts(transaction: Transaction, rows: List<DocumentSnapshot>): Set<String> =
+        rows.mapNotNull { row -> row.getString("accountId")?.takeIf { it.isNotBlank() && '/' !in it } }
+            .distinct().filterTo(mutableSetOf()) { id ->
+                IndianAccountCatalog.optionById(id) == null &&
+                    transaction.get(accountsCollection().document(id)).exists()
+            }
+
+    private fun writeSettlementActivity(
+        transaction: Transaction, row: DocumentSnapshot, history: DocumentReference,
+        action: LedgerAction, settled: Double?, date: String, storedAccounts: Set<String>
+    ) {
+        val accountId = row.getString("accountId").orEmpty()
+        transaction.set(activityCollection().document(history.id), activityFields(
+            action,
+            row.getString("customerName").orEmpty(),
+            row.getString("transactionName") ?: row.getString("name").orEmpty(),
+            customerId = row.getString("customerId").orEmpty(),
+            transactionIds = listOf(row.id)
+        ) + mapOf(
+            "accountId" to accountId,
+            "accountName" to (row.getString("accountName") ?: IndianAccountCatalog.optionById(accountId)?.name.orEmpty()),
+            "accountWasStored" to (accountId in storedAccounts),
+            "amountSettled" to settled,
+            "paymentDate" to date
         ))
     }
 
@@ -785,95 +926,62 @@ class FirebaseRepository(
         savingsCollection().document(entryId).delete().await()
     }
 
-    fun listenAllData(onResult: (AppData) -> Unit): List<com.google.firebase.firestore.ListenerRegistration> {
-        val root = userRoot()
-
-        var latestCustomers: List<com.google.firebase.firestore.DocumentSnapshot> = emptyList()
-        var latestAccounts: List<com.google.firebase.firestore.DocumentSnapshot> = emptyList()
-        var latestTransactions: List<com.google.firebase.firestore.DocumentSnapshot> = emptyList()
-        var latestPayments: List<com.google.firebase.firestore.DocumentSnapshot> = emptyList()
-        var latestSavings: List<com.google.firebase.firestore.DocumentSnapshot> = emptyList()
-
-        var customersReady = false
-        var accountsReady = false
-        var transactionsReady = false
-        var paymentsReady = false
-        var savingsReady = false
-
+    fun listenAllData(
+        onStatus: (LedgerCloudState) -> Unit = {},
+        onResult: (AppData) -> Unit
+    ): List<com.google.firebase.firestore.ListenerRegistration> {
+        val collections = listOf("customers", "accounts", "transactions", "payments", "savings")
+        val snapshots = mutableMapOf<String, QuerySnapshot>()
+        val states = mutableMapOf<String, LedgerCloudState>()
         var snapshotVersion = 0L
 
-        fun notifyIfReady() {
-            if (customersReady && accountsReady && transactionsReady && paymentsReady && savingsReady) {
-                snapshotVersion++
-                onResult(
-                    buildAppData(
-                        customers = latestCustomers,
-                        accounts = latestAccounts,
-                        transactions = latestTransactions,
-                        payments = latestPayments,
-                        savings = latestSavings,
-                        snapshotVersion = snapshotVersion
-                    )
-                )
-            }
+        fun publishStatus() {
+            onStatus(when {
+                LedgerCloudState.ERROR in states.values -> LedgerCloudState.ERROR
+                LedgerCloudState.PENDING in states.values -> LedgerCloudState.PENDING
+                LedgerCloudState.CACHED in states.values -> LedgerCloudState.CACHED
+                states.size < collections.size -> LedgerCloudState.CONNECTING
+                else -> LedgerCloudState.CURRENT
+            })
         }
 
-        val r1 = root.collection("customers").addSnapshotListener { snap, error ->
-            // BUG-31: Check for Firestore errors before processing snapshot
-            if (error != null) {
-                android.util.Log.w("FirebaseRepository", "Customers listener error: ${error.localizedMessage}", error)
-                return@addSnapshotListener
+        return collections.map { name ->
+            userRoot().collection(name).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                if (error != null || snapshot == null) {
+                    states[name] = LedgerCloudState.ERROR
+                    publishStatus()
+                    return@addSnapshotListener
+                }
+                states[name] = when {
+                    snapshot.metadata.hasPendingWrites() -> LedgerCloudState.PENDING
+                    snapshot.metadata.isFromCache -> LedgerCloudState.CACHED
+                    else -> LedgerCloudState.CURRENT
+                }
+                publishStatus()
+                snapshots[name] = snapshot
+                if (snapshots.size != collections.size) return@addSnapshotListener
+                if (snapshotVersion == 0L) {
+                    // An empty initial cache also occurs on a fresh device with a populated server ledger.
+                    val hasCachedLedger = listOf("transactions", "payments", "savings").any { !snapshots.getValue(it).isEmpty } ||
+                        snapshots.getValue("accounts").documents.any { (it.getDouble("dueAmount") ?: 0.0) != 0.0 } ||
+                        snapshots.getValue("customers").documents.any { (it.getDouble("creditDueAmount") ?: 0.0) != 0.0 }
+                    val allServer = snapshots.values.none { it.metadata.isFromCache }
+                    val populatedCache = hasCachedLedger && snapshots.values.all { it.metadata.isFromCache }
+                    if (!allServer && !populatedCache) return@addSnapshotListener
+                } else if (snapshot.documentChanges.isEmpty()) {
+                    // An acknowledgement updates the status without rebuilding the visible ledger.
+                    return@addSnapshotListener
+                }
+                onResult(buildAppData(
+                    customers = snapshots.getValue("customers").documents,
+                    accounts = snapshots.getValue("accounts").documents,
+                    transactions = snapshots.getValue("transactions").documents,
+                    payments = snapshots.getValue("payments").documents,
+                    savings = snapshots.getValue("savings").documents,
+                    snapshotVersion = ++snapshotVersion
+                ))
             }
-            latestCustomers = snap?.documents.orEmpty()
-            customersReady = true
-            notifyIfReady()
         }
-
-        val r2 = root.collection("accounts").addSnapshotListener { snap, error ->
-            // BUG-31: Check for Firestore errors before processing snapshot
-            if (error != null) {
-                android.util.Log.w("FirebaseRepository", "Accounts listener error: ${error.localizedMessage}", error)
-                return@addSnapshotListener
-            }
-            latestAccounts = snap?.documents.orEmpty()
-            accountsReady = true
-            notifyIfReady()
-        }
-
-        val r3 = root.collection("transactions").addSnapshotListener { snap, error ->
-            // BUG-31: Check for Firestore errors before processing snapshot
-            if (error != null) {
-                android.util.Log.w("FirebaseRepository", "Transactions listener error: ${error.localizedMessage}", error)
-                return@addSnapshotListener
-            }
-            latestTransactions = snap?.documents.orEmpty()
-            transactionsReady = true
-            notifyIfReady()
-        }
-
-        val r4 = root.collection("payments").addSnapshotListener { snap, error ->
-            // BUG-31: Check for Firestore errors before processing snapshot
-            if (error != null) {
-                android.util.Log.w("FirebaseRepository", "Payments listener error: ${error.localizedMessage}", error)
-                return@addSnapshotListener
-            }
-            latestPayments = snap?.documents.orEmpty()
-            paymentsReady = true
-            notifyIfReady()
-        }
-
-        val r5 = root.collection("savings").addSnapshotListener { snap, error ->
-            // BUG-31: Check for Firestore errors before processing snapshot
-            if (error != null) {
-                android.util.Log.w("FirebaseRepository", "Savings listener error: ${error.localizedMessage}", error)
-                return@addSnapshotListener
-            }
-            latestSavings = snap?.documents.orEmpty()
-            savingsReady = true
-            notifyIfReady()
-        }
-
-        return listOf(r1, r2, r3, r4, r5)
     }
 
     suspend fun syncLedger() {
@@ -898,7 +1006,14 @@ class FirebaseRepository(
         settings: Map<String, Any?> = emptyMap(),
         source: Source = Source.SERVER
     ): FirestoreBackupPayload {
-        val customers = customersCollection().get(source).await().documents.map { document ->
+        // Start independent account-scoped reads together, then join them to build the same payload.
+        val customersRead = customersCollection().get(source)
+        val accountsRead = accountsCollection().get(source)
+        val transactionsRead = transactionsCollection().get(source)
+        val paymentsRead = paymentsCollection().get(source)
+        val savingsRead = savingsCollection().get(source)
+        val activityRead = activityCollection().get(source)
+        val customers = customersRead.await().documents.map { document ->
             BackupRecord(
                 id = document.id,
                 fields = mapOf(
@@ -909,7 +1024,7 @@ class FirebaseRepository(
             )
         }
         val customerNames = customers.associate { it.id to it.fields["name"] }
-        val accounts = accountsCollection().get(source).await().documents.map { document ->
+        val accounts = accountsRead.await().documents.map { document ->
             BackupRecord(
                 id = document.id,
                 fields = mapOf(
@@ -927,7 +1042,7 @@ class FirebaseRepository(
                 )
             )
         }
-        val transactions = transactionsCollection().get(source).await().documents.map { document ->
+        val transactions = transactionsRead.await().documents.map { document ->
             BackupRecord(
                 id = document.id,
                 fields = mapOf(
@@ -967,7 +1082,7 @@ class FirebaseRepository(
                 )
             )
         }
-        val payments = paymentsCollection().get(source).await().documents.map { document ->
+        val payments = paymentsRead.await().documents.map { document ->
             BackupRecord(
                 id = document.id,
                 fields = mapOf(
@@ -980,7 +1095,7 @@ class FirebaseRepository(
             )
         }
 
-        val savings = savingsCollection().get(source).await().documents.map { document ->
+        val savings = savingsRead.await().documents.map { document ->
             BackupRecord(
                 id = document.id,
                 fields = mapOf(
@@ -1000,8 +1115,9 @@ class FirebaseRepository(
             coroutineScope {
                 chunk.map { record ->
                     async {
-                        val settlements = settlementHistoryCollection(record.id).get(source).await().documents
+                        val settlementRead = settlementHistoryCollection(record.id).get(source)
                         val transfers = transferHistoryCollection(record.id).get(source).await().documents
+                        val settlements = settlementRead.await().documents
                         if (settlements.isEmpty() && transfers.isEmpty()) null
                         else BackupTransactionHistory(
                             transactionId = record.id,
@@ -1023,7 +1139,7 @@ class FirebaseRepository(
             payments = payments,
             savings = savings,
             transactionHistory = history,
-            activityLog = activityCollection().get(source).await().documents.map {
+            activityLog = activityRead.await().documents.map {
                 BackupRecord(it.id, it.data.orEmpty())
             }
         )

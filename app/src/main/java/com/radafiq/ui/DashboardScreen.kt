@@ -106,6 +106,7 @@ import com.radafiq.data.security.AppSecurityState
 import com.radafiq.data.settings.AppSettingsState
 import com.radafiq.data.settings.AppThemeMode
 import com.radafiq.viewmodel.MainViewModel
+import com.radafiq.data.repository.LedgerCloudState
 import com.radafiq.viewmodel.PersonSummary
 import java.time.LocalDate
 
@@ -155,6 +156,7 @@ fun DashboardScreen(
     isDriveOperationInProgress: Boolean,
     driveBackupStatusMessage: String,
     onLogout: () -> Unit,
+    isOnline: Boolean,
     onLock: () -> Unit = {},
     onOpenCustomer: (String) -> Unit = {},
     onOpenAccount: (String) -> Unit = {}
@@ -186,6 +188,7 @@ fun DashboardScreen(
                             profileName = profileName,
                             onAddCustomer = { navController.navigate("addTransaction") },
                             onOpenAccounts = { currentScreen = DashboardTab.ACCOUNTS },
+                            isOnline = isOnline,
                             modifier = Modifier.padding(padding)
                         )
 
@@ -305,10 +308,32 @@ fun HomeScreen(
     profileName: String,
     onAddCustomer: () -> Unit,
     onOpenAccounts: () -> Unit,
+    isOnline: Boolean,
     modifier: Modifier = Modifier
 ) {
     val aggregates by vm.aggregates.collectAsState()
     val driveOperationMessage by vm.driveOperationMessage.collectAsState()
+    if (aggregates.snapshotVersion == 0L) {
+        val cloudState by vm.ledgerCloudState.collectAsState()
+        val syncStatus by vm.syncStatus.collectAsState()
+        val unavailable = cloudState == LedgerCloudState.ERROR || syncStatus.state == MainViewModel.SyncState.ERROR
+        if (isOnline && !unavailable) {
+            LedgerLoadingSkeleton(modifier.radafiqScrollBackground())
+        } else {
+            Column(
+                modifier = modifier.fillMaxSize().radafiqScrollBackground().padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)
+            ) {
+                Text(
+                    if (isOnline) "Could not load your ledger." else "No saved ledger is available offline.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (isOnline) OutlinedButton(onClick = vm::triggerSync) { Text("Retry") }
+            }
+        }
+        return
+    }
 
     val visibleCards = aggregates.visibleCards
     val cardTotals = aggregates.cardTotals

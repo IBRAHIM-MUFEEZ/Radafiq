@@ -7,6 +7,7 @@ import com.radafiq.data.auth.CredentialManagerHelper
 import com.radafiq.data.auth.LocalIdentityRepository
 import com.radafiq.data.backup.BackupJsonSerializer
 import com.radafiq.data.backup.DriveBackupRepository
+import com.radafiq.data.security.SecurityBackupStore
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.AppData
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -17,14 +18,16 @@ import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
 import com.radafiq.data.models.FirestoreBackupPayload
+import com.radafiq.data.models.LedgerActivity
+import com.radafiq.data.models.LedgerActivityDestination
 import com.radafiq.data.models.SettlementHistoryEntry
 import com.radafiq.data.models.TransferHistoryEntry
 import com.radafiq.data.models.SplitEntry
 import com.radafiq.data.profile.UserProfileRepository
 import com.radafiq.data.repository.FirebaseRepository
+import com.radafiq.data.repository.LedgerCloudState
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
-import com.radafiq.data.security.AppSecurityRepository
 import com.radafiq.data.settings.AppSettingsRepository
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -33,11 +36,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -255,11 +261,28 @@ class MainViewModel(
     // ── Pre-computed dashboard aggregates (computed off main thread) ─────────────────
     private val _aggregates = MutableStateFlow(DashboardAggregates())
     val aggregates: StateFlow<DashboardAggregates> = _aggregates.asStateFlow()
+    private val hasLedgerSnapshot = MutableStateFlow(false)
 
     private val _accountUsage = MutableStateFlow<Map<String, Int>>(emptyMap())
     val accountUsage: StateFlow<Map<String, Int>> = _accountUsage.asStateFlow()
 
     suspend fun getActivityLog() = repository.getActivityLog()
+
+    suspend fun resolveActivityTransaction(activity: LedgerActivity) = withTimeout(12_000L) {
+        val ids = activity.transactionIds.toSet()
+        val legacyOwners = customers.value.flatMap { customer ->
+            customer.transactions.filter { it.id in ids }.map { it.id to customer.id }
+        }.toMap()
+        val target = repository.resolveActivityTransaction(activity, legacyOwners)
+        if (target is LedgerActivityDestination.Transaction) customers.first { snapshot ->
+            snapshot.any { customer ->
+                customer.id == target.customerId && customer.transactions.any { transaction ->
+                    transaction.id == target.transactionId && transaction.isSettled == target.isSettled
+                }
+            }
+        }
+        target
+    }
 
     suspend fun renameCustomer(customerId: String, oldName: String, name: String) {
         repository.renameCustomer(customerId, oldName, name)
@@ -274,7 +297,12 @@ class MainViewModel(
     private fun startAggregationFlow() {
         _computeAggregatesJob?.cancel()
         _computeAggregatesJob = viewModelScope.launch(Dispatchers.Default) {
-            combine(_cards, _customers) { cards, customers ->
+            combine(_cards, _customers, hasLedgerSnapshot) { _, _, ready ->
+                if (!ready) return@combine DashboardAggregates()
+                // Both lists are published before readiness. Read their current values even if the
+                // individual combine collectors have not delivered their initial updates yet.
+                val cards = _cards.value
+                val customers = _customers.value
                 _snapshotVersion++
                 val aggregates = computeAggregates(_snapshotVersion, cards, customers)
                 val transactionAccounts = customers.asSequence().flatMap { it.transactions.asSequence() }
@@ -368,18 +396,18 @@ class MainViewModel(
     data class SyncStatus(val state: SyncState = SyncState.IDLE, val message: String = "")
     private val _syncStatus = MutableStateFlow(SyncStatus())
     val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
+    private val _ledgerCloudState = MutableStateFlow(LedgerCloudState.CONNECTING)
+    val ledgerCloudState = _ledgerCloudState.asStateFlow()
     private var syncJob: Job? = null
     private var syncStatusResetJob: Job? = null
 
     private var autoBackupJob: Job? = null
+    private var autoBackupPending = false
     private var appContext: Context? = null
     private var profileRepository: UserProfileRepository? = null
     private var settingsRepository: AppSettingsRepository? = null
-    private var securityRepository: AppSecurityRepository? = null
     private val driveBackupRepository = DriveBackupRepository()
     private val driveOperationMutex = Mutex()
-    // BUG-45: Use AtomicBoolean for thread-safe concurrent state updates
-    @Volatile
     private var hasObservedInitialSnapshot = false
     private val restoreMutex = Mutex()
     private var restoreInProgress = false
@@ -389,17 +417,12 @@ class MainViewModel(
     fun initAutoBackup(
         context: Context,
         profileRepo: UserProfileRepository,
-        settingsRepo: AppSettingsRepository,
-        securityRepo: AppSecurityRepository
+        settingsRepo: AppSettingsRepository
     ) {
         if (appContext == null) appContext = context.applicationContext
         profileRepository = profileRepo
         settingsRepository = settingsRepo
-        securityRepository = securityRepo
-        // Pre-warm encrypted security prefs on IO dispatcher
-        viewModelScope.launch(Dispatchers.IO) {
-            securityRepo.warmUp()
-        }
+        if (autoBackupPending) startPendingBackup()
     }
 
     init {
@@ -413,12 +436,21 @@ class MainViewModel(
                 LocalIdentityRepository.warmUp(ctx)
             }
         }
-        startListening()
         startAggregationFlow()
     }
 
+    fun openLedger() {
+        if (firestoreListeners.isEmpty()) startListening()
+    }
+
     private fun startListening() {
-        firestoreListeners = repository.listenAllData(::handleObservedAppData)
+        val owner = repository
+        firestoreListeners = owner.listenAllData(onStatus = { state ->
+            if (repository === owner) {
+                _ledgerCloudState.value = state
+                if (state == LedgerCloudState.CURRENT && autoBackupPending) startPendingBackup()
+            }
+        }) { data -> if (repository === owner) handleObservedAppData(data) }
     }
 
     /**
@@ -427,6 +459,9 @@ class MainViewModel(
      */
     fun reinitialize() {
         autoBackupJob?.cancel()
+        autoBackupJob = null
+        autoBackupPending = false
+        _ledgerCloudState.value = LedgerCloudState.CONNECTING
         syncJob?.cancel()
         syncStatusResetJob?.cancel()
         _syncStatus.value = SyncStatus()
@@ -435,6 +470,7 @@ class MainViewModel(
         firestoreListeners.forEach { it.remove() }
         firestoreListeners = emptyList()
         hasObservedInitialSnapshot = false
+        hasLedgerSnapshot.value = false
         _cards.value = emptyList()
         _customers.value = emptyList()
         _deletedCustomers.value = emptyList()
@@ -444,7 +480,6 @@ class MainViewModel(
         _aggregates.value = DashboardAggregates()
         _snapshotVersion = 0L
         repository = FirebaseRepository()
-        startListening()
         startAggregationFlow()
     }
 
@@ -454,16 +489,33 @@ class MainViewModel(
         _cards.value = appData.accounts
         _customers.value = appData.customers
         _deletedCustomers.value = appData.deletedCustomers
+        hasLedgerSnapshot.value = true
 
         if (!firstSnapshot && !restoreInProgress) scheduleAutoBackup()
     }
 
     private fun scheduleAutoBackup() {
+        autoBackupPending = true
+        startPendingBackup()
+    }
+
+    fun queueDriveSecurityBackup(userId: String) {
+        viewModelScope.launch {
+            if (FirebaseAuth.getInstance().currentUser?.uid == userId) scheduleAutoBackup()
+        }
+    }
+
+    private fun startPendingBackup() {
         val context = appContext ?: return
-        autoBackupJob?.cancel()
+        if (profileRepository == null || settingsRepository == null) return
+        if (autoBackupJob?.isActive == true || _ledgerCloudState.value != LedgerCloudState.CURRENT) return
         autoBackupJob = viewModelScope.launch {
-            delay(3_000L) // debounce — wait 3s after last change
-            performAutoBackup(context)
+            while (autoBackupPending && _ledgerCloudState.value == LedgerCloudState.CURRENT) {
+                delay(3_000L)
+                if (_ledgerCloudState.value != LedgerCloudState.CURRENT) break
+                autoBackupPending = false
+                performAutoBackup(context)
+            }
         }
     }
 
@@ -471,22 +523,22 @@ class MainViewModel(
         val user = FirebaseAuth.getInstance().currentUser ?: return
         val email = user.email ?: return
         val activeRepository = repository
+        val profile = profileRepository ?: return
+        val settings = settingsRepository ?: return
         driveOperationMutex.lock()
         try {
             val uploaded = withTimeout(30_000L) {
                 val token = CredentialManagerHelper.fetchDriveToken(context, email)
                 if (token == null) return@withTimeout false
                 if (FirebaseAuth.getInstance().currentUser?.uid != user.uid) return@withTimeout false
-                val payload = activeRepository.exportBackup(
-                    profile = profileRepository?.exportProfileMap(Source.SERVER) ?: emptyMap(),
-                    settings = mapOf(
-                        "app" to (settingsRepository?.exportSettings() ?: emptyMap()),
-                        "security" to (securityRepository?.exportSettings() ?: emptyMap())
-                    ),
-                    source = Source.SERVER
-                )
                 withContext(Dispatchers.IO) {
-                    val json = BackupJsonSerializer.toJson(payload)
+                    val json = encodeDriveBackup(user.uid) {
+                        activeRepository.exportBackup(
+                            profile = profile.exportProfileMap(Source.SERVER),
+                            settings = mapOf("app" to settings.exportSettings()),
+                            source = Source.SERVER
+                        )
+                    }
                     if (FirebaseAuth.getInstance().currentUser?.uid != user.uid) false
                     else {
                         driveBackupRepository.uploadBackup(token, json).getOrThrow()
@@ -498,10 +550,12 @@ class MainViewModel(
                 recordDriveBackupCompleted()
             }
         } catch (_: TimeoutCancellationException) {
+            if (_ledgerCloudState.value != LedgerCloudState.CURRENT) autoBackupPending = true
             android.util.Log.w("AutoBackup", "Auto-backup timed out")
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
+            if (_ledgerCloudState.value != LedgerCloudState.CURRENT) autoBackupPending = true
             android.util.Log.w("AutoBackup", "Auto-backup failed")
         } finally {
             driveOperationMutex.unlock()
@@ -534,6 +588,11 @@ class MainViewModel(
     /** Refresh the customer ledger from Firestore. */
     fun triggerSync() {
         if (syncJob?.isActive == true) return
+        if (_ledgerCloudState.value == LedgerCloudState.ERROR) {
+            firestoreListeners.forEach { it.remove() }
+            _ledgerCloudState.value = LedgerCloudState.CONNECTING
+            startListening()
+        }
         val activeRepository = repository
         syncStatusResetJob?.cancel()
         _syncStatus.value = SyncStatus(SyncState.SYNCING, "Syncing ledger…")
@@ -577,10 +636,17 @@ class MainViewModel(
         source: Source = Source.SERVER
     ) = repository.exportBackup(profile = profile, settings = settings, source = source)
 
+    internal suspend fun encodeDriveBackup(userId: String, ledger: suspend () -> FirestoreBackupPayload): String =
+        coroutineScope {
+            val security = async { SecurityBackupStore().load(userId) }
+            BackupJsonSerializer.toDriveJson(ledger(), security.await())
+        }
+
     /** Restore backup using the ViewModel's own repository — awaits all Firestore writes. */
     suspend fun restoreBackup(payload: FirestoreBackupPayload) = restoreMutex.withLock {
         restoreInProgress = true
         autoBackupJob?.cancel()
+        autoBackupPending = false
         try {
             repository.restoreBackup(payload)
         } finally {
@@ -871,9 +937,7 @@ class MainViewModel(
                     newCustomerId = newCustomerId,
                     newCustomerName = newCustomerName,
                     oldCustomerId = transaction.customerId,
-                    oldCustomerName = oldCustomerName,
-                    splitGroupId = transaction.splitGroupId,
-                    emiGroupId = transaction.emiGroupId
+                    oldCustomerName = oldCustomerName
                 )
                 // Signal UI that transfer committed — only now should it set undo state
                 _transferEvents.send(TransferEvent.Success(

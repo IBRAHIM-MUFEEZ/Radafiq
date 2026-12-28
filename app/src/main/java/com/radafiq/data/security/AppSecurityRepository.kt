@@ -2,15 +2,24 @@ package com.radafiq.data.security
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.CancellationException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 data class AppSecurityState(
     val lockEnabled: Boolean = false,
@@ -18,448 +27,548 @@ data class AppSecurityState(
     val hasPasscode: Boolean = false,
     val hasRecoveryQuestion: Boolean = false,
     val recoveryQuestion: String = "",
-    val isUnlocked: Boolean = true
+    val isUnlocked: Boolean = false,
+    val verifyingCloudChange: Boolean = false,
+    val needsCloudRetry: Boolean = false,
+    val needsRecoverySetup: Boolean = false,
+    val needsRecoveryKey: Boolean = false,
+    val hasLegacyPin: Boolean = false,
+    val legacyRecoveryQuestion: String? = null,
+    val pendingRecoveryKey: String? = null
 )
 
-class AppSecurityRepository(context: Context) {
+internal class SecurityFlowException(message: String) : IllegalStateException(message)
+
+class AppSecurityRepository internal constructor(
+    context: Context,
+    private val uid: String?,
+    private val backupStore: SecurityBackupStore = SecurityBackupStore(),
+    private val onBackupUpdated: (String) -> Unit = {}
+) {
     private val appContext = context.applicationContext
-    private val legacyPreferences: SharedPreferences = appContext.getSharedPreferences(
-        LEGACY_PREFERENCES_NAME,
-        Context.MODE_PRIVATE
-    )
-    private val preferences: SharedPreferences = createSecurePreferences(appContext)
+    private val preferences by lazy { securePreferences("$ENCRYPTED_PREFERENCES_NAME.account.$uid") }
+    private val operations = Mutex()
+    private val _state = MutableStateFlow(AppSecurityState())
+    val state = _state.asStateFlow()
+    private val encryptedLegacyPreferences by lazy { securePreferences(ENCRYPTED_PREFERENCES_NAME) }
+    private val plainLegacyPreferences by lazy { appContext.getSharedPreferences("radafiq_security", Context.MODE_PRIVATE) }
+    private var requireSessionPin = true
+    @Volatile private var lockGeneration = 0L
 
-    private val _state: MutableStateFlow<AppSecurityState>
-    val state: StateFlow<AppSecurityState>
-
-    init {
-        migrateLegacyPreferencesIfNeeded()
-        _state = MutableStateFlow(loadState(preferences))
-        state = _state.asStateFlow()
+    suspend fun prepare(freshSignIn: Boolean = false) = securityOperation { account ->
+        if (freshSignIn) {
+            coroutineScope {
+                val remote = async { backupStore.load(account) }
+                lock(requirePin = true)
+                applyConfirmedBackup(account, remote.await())
+            }
+        } else {
+            lock()
+            requireSessionPin = preferences.getBoolean("require_pin", false)
+            val cached = localCredentials()
+            val localRevision = preferences.getString("revision", null)
+            if (!preferences.getBoolean("require_cloud_check", false) && cached != null && localRevision != null) {
+                publish(cached, unlocked = false)
+            } else {
+                applyConfirmedBackup(account, backupStore.load(account), cached, localRevision)
+            }
+        }
     }
 
-    /** Pre-warm already loads eagerly in init; kept for API compatibility. */
-    fun warmUp() {
-        // Already initialized in init — no-op
+    suspend fun observeSecurityChanges() {
+        val owner = checkNotNull(uid)
+        try {
+            backupStore.confirmedRevisions(owner).collect { revision ->
+                securityOperation { account ->
+                    if (preferences.getString("revision", null) != revision && !_state.value.needsRecoveryKey) {
+                        blockUntilVerified()
+                        // A local PIN change may have committed while the listener callback was queued.
+                        applyConfirmedBackup(account, backupStore.load(account))
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            securityOperation { blockUntilVerified(needsRetry = true) }
+            throw error
+        }
     }
 
-    fun setPasscode(
-        passcode: String,
-        recoveryQuestion: String,
-        recoveryAnswer: String
+    @Synchronized private fun blockUntilVerified(needsRetry: Boolean = false) {
+        lockGeneration++
+        _state.value = AppSecurityState(verifyingCloudChange = true, needsCloudRetry = needsRetry)
+        requireSessionPin = true
+        check(preferences.edit().putBoolean("require_cloud_check", true).commit())
+    }
+
+    private suspend fun applyConfirmedBackup(
+        account: String, remote: EncryptedSecurityBackup?, cached: SecurityCredentials? = localCredentials(),
+        localRevision: String? = preferences.getString("revision", null)
     ) {
-        val normalized = passcode.trim()
-        val normalizedQuestion = recoveryQuestion.trim()
-        val normalizedAnswer = normalizeRecoveryAnswer(recoveryAnswer)
-        if (
-            !isValidPasscode(normalized) ||
-            normalizedQuestion.isBlank() ||
-            normalizedAnswer.length < MIN_RECOVERY_ANSWER_LENGTH
-        ) {
-            return
+        when {
+            remote == null -> {
+                if (localRevision != null) throw SecurityFlowException("The account security backup could not be found.")
+                publish(cached, unlocked = false)
+                if (cached == null) {
+                    // Earlier versions stored the lock without an account owner.
+                    // Offer migration, but only bind it after the user proves they know the old secret.
+                    val legacy = legacyMigration.withLock { runCatching { availableLegacy(account) }.getOrNull() }
+                    _state.value = _state.value.copy(
+                        hasLegacyPin = legacy != null, legacyRecoveryQuestion = legacy?.recoveryQuestion
+                    )
+                }
+            }
+            remote.revision == localRevision && cached != null -> publish(cached, unlocked = false)
+            else -> {
+                val key = preferences.getString("recovery_key", null)
+                val restored = key?.let { runCatching { decrypt(account, it, remote) }.getOrNull() }
+                if (restored == null) {
+                    blockUntilVerified()
+                    _state.value = AppSecurityState(needsRecoveryKey = true)
+                } else {
+                    storeLocally(restored, key, remote.revision, resetBiometrics = true)
+                    publish(restored, unlocked = false)
+                }
+            }
+        }
+        if (!_state.value.needsRecoveryKey) check(preferences.edit().remove("require_cloud_check").commit())
+    }
+
+    suspend fun migrateLegacyPin(passcode: String) = migrateLegacy { _, legacy ->
+        verifyLegacy(Attempt.PIN, passcode.trim(), legacy)
+        legacy.credentials.copy(pin = LocalVerifier.create(passcode.trim()))
+    }
+
+    suspend fun migrateLegacyRecovery(answer: String, passcode: String, reauthenticate: suspend () -> Unit) =
+        migrateLegacy { account, legacy ->
+            check(legacy.recoveryQuestion != null)
+            val normalized = normalizeRecoveryAnswer(answer)
+            verifyLegacy(Attempt.RECOVERY, "recovery:$normalized", legacy)
+            withContext(Dispatchers.Main) { reauthenticate() }
+            backupStore.requireAccount(account)
+            require(isValidPasscode(passcode))
+            legacy.credentials.copy(
+                pin = LocalVerifier.create(passcode),
+                recoveryAnswer = LocalVerifier.create("recovery:$normalized")
+            )
         }
 
-        persistSecurity(
-            passcode = normalized,
-            recoveryQuestion = normalizedQuestion,
-            recoveryAnswer = normalizedAnswer,
-            lockEnabled = true,
-            biometricEnabled = _state.value.biometricEnabled,
-            isUnlocked = true
-        )
+    private suspend fun migrateLegacy(
+        verifyAndUpdate: suspend (String, LegacySecurity) -> SecurityCredentials
+    ) = authenticate { account, attempt ->
+        legacyMigration.withLock {
+            check(_state.value.hasLegacyPin && localCredentials() == null && !_state.value.needsRecoveryKey)
+            val legacy = availableLegacy(account)
+                ?: throw SecurityFlowException("This device’s previous lock is unavailable. Sign in again to refresh security setup.")
+            val migrated = verifyAndUpdate(account, legacy)
+            requireActiveAttempt(attempt)
+            // Retain an ownership marker if the upload succeeds but the app stops before cleanup.
+            check(encryptedLegacyPreferences.edit().putString("legacy_claim_uid", account).commit())
+            saveBackup(account, migrated, attempt, resetBiometrics = true)
+            for (source in listOf(encryptedLegacyPreferences, plainLegacyPreferences)) {
+                source.edit().remove("passcode_hash").remove("passcode_salt")
+                    .remove("recovery_question").remove("recovery_answer_hash").remove("recovery_answer_salt")
+                    .remove("failed_attempts").remove("locked_until_ms")
+                    .remove("biometric_enabled").remove("lock_enabled").apply()
+            }
+            migrated
+        }
     }
 
-    fun updatePasscode(
-        currentPasscode: String,
-        newPasscode: String,
-        recoveryQuestion: String,
-        recoveryAnswer: String
-    ): Boolean {
-        if (!matchesPasscode(currentPasscode)) return false
+    private fun verifyLegacy(attempt: Attempt, secret: String, legacy: LegacySecurity) {
+        val prefs = encryptedLegacyPreferences
+        if (!prefs.contains("legacy_attempts_initialized")) {
+            check(prefs.edit()
+                .putInt("PIN_failures", legacy.source.getInt("failed_attempts", 0))
+                .putLong("PIN_blocked_until", legacy.source.getLong("locked_until_ms", 0))
+                .putBoolean("legacy_attempts_initialized", true).commit())
+        }
+        val verifier = if (attempt == Attempt.PIN) legacy.credentials.pin else checkNotNull(legacy.credentials.recoveryAnswer)
+        verify(attempt, secret, verifier, prefs)
+    }
 
-        val normalized = newPasscode.trim()
-        val normalizedQuestion = recoveryQuestion.trim()
-        val normalizedAnswer = normalizeRecoveryAnswer(recoveryAnswer)
-        if (
-            !isValidPasscode(normalized) ||
-            normalizedQuestion.isBlank() ||
-            normalizedAnswer.length < MIN_RECOVERY_ANSWER_LENGTH
-        ) {
-            return false
+    suspend fun restoreSecurityBackup(recoveryKey: String) = restoreConfirmedBackup(recoveryKey, null)
+
+    internal suspend fun restoreDriveSecurityBackup(recoveryKey: String, driveCopy: EncryptedSecurityBackup) =
+        restoreConfirmedBackup(recoveryKey, driveCopy)
+
+    private suspend fun restoreConfirmedBackup(recoveryKey: String, driveCopy: EncryptedSecurityBackup?) = securityOperation { account ->
+        check(_state.value.needsRecoveryKey)
+        val remote = backupStore.load(account)
+            ?: throw SecurityFlowException("The account security backup could not be found.")
+        if (driveCopy != null && driveCopy != remote) {
+            throw SecurityFlowException("This Drive copy is out of date or belongs to another account. Use the current cloud backup.")
+        }
+        val key = recoveryKey.trim()
+        val restored = runCatching { decrypt(account, key, driveCopy ?: remote) }.getOrElse {
+            throw SecurityFlowException("This recovery key could not open the backup.")
+        }
+        storeLocally(restored, key, remote.revision, resetBiometrics = true)
+        check(preferences.edit().remove("show_recovery_key").remove("require_cloud_check").commit())
+        publish(restored, unlocked = false)
+    }
+
+    suspend fun setPasscode(passcode: String, question: String, answer: String) = authenticate { account, attempt ->
+        val current = _state.value
+        check(!current.verifyingCloudChange && !current.needsRecoveryKey && (localCredentials() == null || (current.isUnlocked && current.needsRecoverySetup)))
+        backupStore.requirePrivateAnswer(account, passcode, answer)
+        val credentials = newCredentials(passcode, question, answer)
+        saveBackup(account, credentials, attempt)
+        credentials
+    }
+
+    suspend fun updatePasscode(current: String, passcode: String, question: String, answer: String) =
+        authenticate(acceptPin = false) { account, attempt ->
+            check(_state.value.isUnlocked && _state.value.pendingRecoveryKey == null)
+            val old = checkNotNull(localCredentials())
+            verify(Attempt.PIN, current.trim(), old.pin)
+            require(isValidPasscode(passcode))
+            val credentials = if (answer.isBlank() && question == old.question && old.recoveryAnswer != null) {
+                old.copy(pin = LocalVerifier.create(passcode))
+            } else {
+                backupStore.requirePrivateAnswer(account, passcode, answer)
+                newCredentials(passcode, question, answer)
+            }
+            saveBackup(account, credentials, attempt)
+            credentials
         }
 
-        persistSecurity(
-            passcode = normalized,
-            recoveryQuestion = normalizedQuestion,
-            recoveryAnswer = normalizedAnswer,
-            lockEnabled = _state.value.lockEnabled,
-            biometricEnabled = _state.value.biometricEnabled,
-            isUnlocked = true
-        )
-        return true
+    suspend fun unlockWithPasscode(passcode: String) = authenticate { account, attempt ->
+        check(_state.value.hasPasscode && !_state.value.needsRecoveryKey)
+        val old = checkNotNull(localCredentials())
+        verify(Attempt.PIN, passcode.trim(), old.pin)
+        if (!preferences.contains("revision")) {
+            val updated = old.copy(pin = LocalVerifier.create(passcode.trim()))
+            saveBackup(account, updated, attempt)
+            updated
+        } else old
     }
 
-    fun clearPasscode() {
-        preferences.edit()
-            .remove(KEY_PASSCODE_HASH)
-            .remove(KEY_RECOVERY_QUESTION)
-            .remove(KEY_RECOVERY_ANSWER_HASH)
-            .remove(KEY_PASSCODE_SALT)
-            .remove(KEY_RECOVERY_ANSWER_SALT)
-            .remove(KEY_FAILED_ATTEMPTS)
-            .remove(KEY_LOCKED_UNTIL_MS)
-            .putBoolean(KEY_LOCK_ENABLED, false)
-            .putBoolean(KEY_BIOMETRIC_ENABLED, false)
-            .apply()
+    suspend fun resetPasscodeWithRecovery(answer: String, passcode: String, reauthenticate: suspend () -> Unit) =
+        authenticate { account, attempt ->
+            check(_state.value.hasRecoveryQuestion && !_state.value.needsRecoveryKey)
+            val old = checkNotNull(localCredentials())
+            check(old.recoveryAnswer != null)
+            val normalized = normalizeRecoveryAnswer(answer)
+            verify(Attempt.RECOVERY, "recovery:$normalized", old.recoveryAnswer)
+            // The question recovers only the app lock after fresh Google authentication.
+            withContext(Dispatchers.Main) { reauthenticate() }
+            requireActiveAttempt(attempt)
+            backupStore.requireAccount(account)
+            check(isValidPasscode(passcode))
+            val credentials = old.copy(
+                pin = LocalVerifier.create(passcode),
+                recoveryAnswer = old.recoveryAnswer.keepOrUpgrade("recovery:$normalized")
+            )
+            saveBackup(account, credentials, attempt, resetBiometrics = true)
+            credentials
+        }
 
-        _state.value = AppSecurityState(
-            lockEnabled = false,
-            biometricEnabled = false,
-            hasPasscode = false,
-            hasRecoveryQuestion = false,
-            recoveryQuestion = "",
-            isUnlocked = true
-        )
+    @Synchronized fun acknowledgeRecoveryKey() {
+        val current = _state.value
+        if (!current.isUnlocked || current.pendingRecoveryKey == null) return
+        check(preferences.edit().remove("show_recovery_key").commit())
+        _state.value = current.copy(pendingRecoveryKey = null)
     }
 
-    fun setLockEnabled(enabled: Boolean) {
-        if (enabled && !_state.value.hasPasscode) return
-
-        preferences.edit()
-            .putBoolean(KEY_LOCK_ENABLED, enabled)
-            .apply()
-
-        _state.value = _state.value.copy(
-            lockEnabled = enabled,
-            isUnlocked = if (enabled) _state.value.isUnlocked else true
-        )
+    suspend fun revealRecoveryKey(passcode: String): String {
+        val attempt = lockGeneration
+        return securityOperation { account ->
+            check(_state.value.isUnlocked)
+            verify(Attempt.PIN, passcode.trim(), checkNotNull(localCredentials()).pin)
+            synchronized(this@AppSecurityRepository) {
+                requireActiveAttempt(attempt)
+                backupStore.requireAccount(account)
+                checkNotNull(preferences.getString("recovery_key", null))
+            }
+        }
     }
 
-    fun setBiometricEnabled(enabled: Boolean) {
-        if (enabled && !_state.value.hasPasscode) return
+    @Synchronized fun setLockEnabled(enabled: Boolean) {
+        if (!_state.value.isUnlocked || !_state.value.hasPasscode) return
+        check(preferences.edit().putBoolean("lock_enabled", enabled).commit())
+        _state.value = _state.value.copy(lockEnabled = enabled)
+    }
 
-        preferences.edit()
-            .putBoolean(KEY_BIOMETRIC_ENABLED, enabled)
-            .apply()
-
+    @Synchronized fun setBiometricEnabled(enabled: Boolean) {
+        if (!_state.value.isUnlocked || !_state.value.hasPasscode) return
+        check(preferences.edit().putBoolean("biometric_enabled", enabled).commit())
         _state.value = _state.value.copy(biometricEnabled = enabled)
     }
 
-    fun verifyPasscode(passcode: String): Boolean {
-        // FIX-2: Brute-force rate limiting — track failed attempts with exponential back-off.
-        val attempts = preferences.getInt(KEY_FAILED_ATTEMPTS, 0)
-        val lockedUntil = preferences.getLong(KEY_LOCKED_UNTIL_MS, 0L)
-        val now = System.currentTimeMillis()
+    fun biometricAttempt() = lockGeneration
 
-        if (now < lockedUntil) {
-            // Still locked out — reject immediately without checking the passcode
-            return false
-        }
+    @Synchronized fun unlockWithBiometric(attempt: Long) {
+        val current = _state.value
+        if (attempt != lockGeneration || requireSessionPin || !current.hasPasscode || !current.biometricEnabled ||
+            current.needsRecoveryKey || !backupStore.isCurrentAccount(uid)) return
+        val pendingKey = if (preferences.getBoolean("show_recovery_key", false)) preferences.getString("recovery_key", null) else null
+        _state.compareAndSet(current, current.copy(isUnlocked = true, pendingRecoveryKey = pendingKey))
+    }
 
-        val matches = matchesPasscode(passcode)
-        if (matches) {
-            // Reset failure counter on success
-            preferences.edit()
-                .remove(KEY_FAILED_ATTEMPTS)
-                .remove(KEY_LOCKED_UNTIL_MS)
-                .apply()
-            unlock()
-        } else {
-            val newAttempts = attempts + 1
-            // Lockout durations: 5 fails→30s, 7 fails→2min, 10+ fails→10min
-            val lockDurationMs = when {
-                newAttempts >= 10 -> 10 * 60 * 1000L
-                newAttempts >= 7  ->  2 * 60 * 1000L
-                newAttempts >= 5  ->      30 * 1000L
-                else              -> 0L
+    @Synchronized fun lock(requirePin: Boolean = false) {
+        lockGeneration++
+        if (requirePin && uid != null) requirePinOnNextOpen()
+        _state.value = _state.value.copy(
+            isUnlocked = false,
+            biometricEnabled = _state.value.biometricEnabled && !requirePin,
+            pendingRecoveryKey = null
+        )
+    }
+
+    private fun requirePinOnNextOpen() {
+        requireSessionPin = true
+        check(preferences.edit().putBoolean("require_pin", true).putBoolean("require_cloud_check", true).commit())
+    }
+
+    private fun acceptSessionPin() {
+        if (preferences.contains("require_pin")) check(preferences.edit().remove("require_pin").commit())
+        requireSessionPin = false
+    }
+
+    private fun requireActiveAttempt(attempt: Long) {
+        if (attempt != lockGeneration) throw SecurityFlowException("The app was locked. Unlock again to continue.")
+    }
+
+    private suspend fun authenticate(acceptPin: Boolean = true, verify: suspend (String, Long) -> SecurityCredentials) {
+        val attempt = lockGeneration
+        securityOperation { account ->
+            requireActiveAttempt(attempt)
+            val credentials = verify(account, attempt)
+            synchronized(this@AppSecurityRepository) {
+                backupStore.requireAccount(account)
+                if (attempt != lockGeneration) {
+                    // A credential write may already have committed. Keep it, but require a new unlock.
+                    publish(credentials, unlocked = false)
+                    throw SecurityFlowException("The app was locked. Unlock again to continue.")
+                }
+                if (acceptPin) acceptSessionPin()
+                publish(credentials, unlocked = true)
             }
-            preferences.edit()
-                .putInt(KEY_FAILED_ATTEMPTS, newAttempts)
-                .putLong(KEY_LOCKED_UNTIL_MS, if (lockDurationMs > 0) now + lockDurationMs else 0L)
-                .apply()
         }
-        return matches
     }
 
-    /**
-     * Returns how many milliseconds remain in the current lockout period, or 0 if not locked.
-     * UI can call this to show a countdown to the user.
-     */
-    fun lockoutRemainingMs(): Long {
-        val lockedUntil = preferences.getLong(KEY_LOCKED_UNTIL_MS, 0L)
-        return (lockedUntil - System.currentTimeMillis()).coerceAtLeast(0L)
-    }
-
-    /** Returns the current failed-attempt count (for UI display). */
-    fun failedAttemptCount(): Int = preferences.getInt(KEY_FAILED_ATTEMPTS, 0)
-
-    fun resetPasscodeWithRecovery(
-        recoveryAnswer: String,
-        newPasscode: String
-    ): Boolean {
-        val currentRecoveryQuestion = _state.value.recoveryQuestion
-        if (
-            !_state.value.hasRecoveryQuestion ||
-            !matchesRecoveryAnswer(recoveryAnswer) ||
-            !isValidPasscode(newPasscode.trim()) ||
-            currentRecoveryQuestion.isBlank()
-        ) {
-            return false
+    private suspend fun <T> securityOperation(block: suspend (String) -> T): T = withContext(Dispatchers.IO) {
+        operations.withLock {
+            val account = checkNotNull(uid)
+            backupStore.requireAccount(account)
+            block(account)
         }
-
-        persistSecurity(
-            passcode = newPasscode.trim(),
-            recoveryQuestion = currentRecoveryQuestion,
-            recoveryAnswer = normalizeRecoveryAnswer(recoveryAnswer),
-            lockEnabled = true,
-            biometricEnabled = _state.value.biometricEnabled,
-            isUnlocked = true
-        )
-        return true
     }
 
-    fun unlock() {
-        _state.value = _state.value.copy(isUnlocked = true)
+    private suspend fun saveBackup(account: String, credentials: SecurityCredentials, attempt: Long, resetBiometrics: Boolean = false) {
+        requireActiveAttempt(attempt)
+        val revision = preferences.getString("revision", null)
+        val existingKey = preferences.getString("recovery_key", null)
+        val key = existingKey ?: SecurityBackupCipher.generateKey()
+        if (revision == null) {
+            // Save the key before uploading so a process restart can open an upload that committed.
+            check(preferences.edit().putString("recovery_key", key).putBoolean("show_recovery_key", true).commit())
+        }
+        val encrypted = SecurityBackupCipher.encrypt(account, key, credentials.toJson())
+        try {
+            backupStore.save(account, revision, encrypted)
+        } catch (cancelled: CancellationException) {
+            // Cancelling the wait does not cancel Firestore's transaction. Require a confirmed revision.
+            blockUntilVerified(needsRetry = true)
+            throw cancelled
+        } catch (conflict: SecurityBackupConflict) {
+            blockUntilVerified(needsRetry = true)
+            throw SecurityFlowException("Your app lock changed on another device. Verify it again.")
+        }
+        storeLocally(credentials, key, encrypted.revision, resetBiometrics, resetAttempts = true)
+        onBackupUpdated(account)
     }
 
-    fun lock() {
-        _state.value = _state.value.copy(isUnlocked = false)
-    }
-
-    // Security is set up and authorized on each device.
-    fun exportSettings(): Map<String, Any> = emptyMap()
-
-    private fun loadState(prefs: SharedPreferences): AppSecurityState {
-        val hasPasscode = !prefs.getString(KEY_PASSCODE_HASH, null).isNullOrBlank()
-        val recoveryQuestion = prefs.getString(KEY_RECOVERY_QUESTION, null).orEmpty()
-        val hasRecoveryQuestion = recoveryQuestion.isNotBlank() &&
-            !prefs.getString(KEY_RECOVERY_ANSWER_HASH, null).isNullOrBlank()
-        val lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, false) && hasPasscode
-        val biometricEnabled = prefs.getBoolean(KEY_BIOMETRIC_ENABLED, false) && hasPasscode
-        return AppSecurityState(
-            lockEnabled = lockEnabled,
-            biometricEnabled = biometricEnabled,
-            hasPasscode = hasPasscode,
-            hasRecoveryQuestion = hasRecoveryQuestion,
-            recoveryQuestion = recoveryQuestion,
-            isUnlocked = !lockEnabled
-        )
-    }
-
-    private fun persistSecurity(
-        passcode: String,
-        recoveryQuestion: String,
-        recoveryAnswer: String,
-        lockEnabled: Boolean,
-        biometricEnabled: Boolean,
-        isUnlocked: Boolean
+    private fun storeLocally(
+        credentials: SecurityCredentials, key: String, revision: String,
+        resetBiometrics: Boolean, resetAttempts: Boolean = false
     ) {
-        preferences.edit()
-            .putString(KEY_PASSCODE_HASH, hashPasscode(passcode))
-            .putString(KEY_RECOVERY_QUESTION, recoveryQuestion)
-            .putString(KEY_RECOVERY_ANSWER_HASH, hashRecoveryAnswer(recoveryAnswer))
-            .putBoolean(KEY_LOCK_ENABLED, lockEnabled)
-            .putBoolean(KEY_BIOMETRIC_ENABLED, biometricEnabled)
-            .apply()
+        val edit = preferences.edit()
+            .putString("credentials", credentials.toJson())
+            .putString("recovery_key", key)
+            .putString("revision", revision)
+        if (resetBiometrics) edit.putBoolean("biometric_enabled", false)
+        if (resetAttempts) Attempt.entries.forEach { edit.remove("${it.name}_failures").remove("${it.name}_blocked_until") }
+        check(edit.commit())
+    }
 
+    @Synchronized private fun publish(credentials: SecurityCredentials?, unlocked: Boolean) {
+        val hasPrivateRecovery = credentials?.recoveryAnswer?.canVerify == true && credentials.question.isNotBlank() &&
+            !credentials.question.equals("What is your email ID?", ignoreCase = true)
         _state.value = AppSecurityState(
-            lockEnabled = lockEnabled,
-            biometricEnabled = biometricEnabled,
-            hasPasscode = true,
-            hasRecoveryQuestion = true,
-            recoveryQuestion = recoveryQuestion,
-            isUnlocked = isUnlocked
+            lockEnabled = credentials != null && preferences.getBoolean("lock_enabled", true),
+            biometricEnabled = credentials != null && !requireSessionPin && preferences.getBoolean("biometric_enabled", false),
+            hasPasscode = credentials != null,
+            hasRecoveryQuestion = hasPrivateRecovery,
+            recoveryQuestion = credentials?.question.orEmpty(),
+            isUnlocked = unlocked,
+            needsRecoverySetup = credentials != null && !hasPrivateRecovery,
+            pendingRecoveryKey = if (unlocked && preferences.getBoolean("show_recovery_key", false)) {
+                preferences.getString("recovery_key", null)
+            } else null
         )
     }
 
-    private fun matchesPasscode(passcode: String): Boolean {
-        val storedHash = preferences.getString(KEY_PASSCODE_HASH, null).orEmpty()
-        if (storedHash.isBlank()) return false
-
-        val normalized = passcode.trim()
-        if (storedHash.startsWith(PBKDF2_PREFIX)) {
-            return constantTimeEquals(storedHash, hashPasscode(normalized))
+    private fun verify(
+        attempt: Attempt, secret: String, verifier: LocalVerifier, attemptsStore: SharedPreferences = preferences
+    ) {
+        val failureKey = "${attempt.name}_failures"
+        val untilKey = "${attempt.name}_blocked_until"
+        val now = System.currentTimeMillis()
+        val remaining = attemptsStore.getLong(untilKey, 0L) - now
+        if (remaining > 0) {
+            throw SecurityFlowException("Too many attempts. Try again in ${(remaining + 999) / 1000} seconds.")
         }
-
-        val matchesLegacy = constantTimeEquals(storedHash, legacyHashPasscode(normalized))
-        if (matchesLegacy) {
-            preferences.edit().putString(KEY_PASSCODE_HASH, hashPasscode(normalized)).apply()
-        }
-        return matchesLegacy
-    }
-
-    private fun matchesRecoveryAnswer(answer: String): Boolean {
-        val storedHash = preferences.getString(KEY_RECOVERY_ANSWER_HASH, null).orEmpty()
-        if (storedHash.isBlank()) return false
-
-        val normalized = normalizeRecoveryAnswer(answer)
-        if (storedHash.startsWith(PBKDF2_PREFIX)) {
-            return constantTimeEquals(storedHash, hashRecoveryAnswer(normalized))
-        }
-
-        val matchesLegacy = constantTimeEquals(storedHash, legacyHashRecoveryAnswer(normalized))
-        if (matchesLegacy) {
-            preferences.edit().putString(KEY_RECOVERY_ANSWER_HASH, hashRecoveryAnswer(normalized)).apply()
-        }
-        return matchesLegacy
-    }
-
-    private fun hashPasscode(passcode: String): String {
-        return pbkdf2(passcode, getOrCreateSalt())
-    }
-
-    private fun hashRecoveryAnswer(answer: String): String {
-        // FIX-3: Use a separate salt for the recovery answer so it cannot be attacked
-        // together with the passcode even if the passcode salt is known.
-        return pbkdf2("recovery:$answer", getOrCreateRecoverySalt())
-    }
-
-    private fun legacyHashPasscode(passcode: String): String {
-        val salt = preferences.getString(KEY_PASSCODE_SALT, null).orEmpty()
-        val bytes = MessageDigest.getInstance("SHA-256")
-            .digest("$salt:$passcode".toByteArray())
-        return bytes.joinToString(separator = "") { byte -> "%02x".format(byte) }
-    }
-
-    private fun legacyHashRecoveryAnswer(answer: String): String {
-        // Legacy: used the passcode salt — kept only for migration
-        val salt = preferences.getString(KEY_PASSCODE_SALT, null).orEmpty()
-        val bytes = MessageDigest.getInstance("SHA-256")
-            .digest("$salt:recovery:$answer".toByteArray())
-        return bytes.joinToString(separator = "") { byte -> "%02x".format(byte) }
-    }
-
-    private fun getOrCreateSalt(): String {
-        return preferences.getString(KEY_PASSCODE_SALT, null) ?: run {
-            val bytes = ByteArray(16)
-            SecureRandom().nextBytes(bytes)
-            val newSalt = bytes.toHex()
-            preferences.edit().putString(KEY_PASSCODE_SALT, newSalt).apply()
-            newSalt
-        }
-    }
-
-    // FIX-3: Separate salt for recovery answer
-    private fun getOrCreateRecoverySalt(): String {
-        return preferences.getString(KEY_RECOVERY_ANSWER_SALT, null) ?: run {
-            val bytes = ByteArray(16)
-            SecureRandom().nextBytes(bytes)
-            val newSalt = bytes.toHex()
-            preferences.edit().putString(KEY_RECOVERY_ANSWER_SALT, newSalt).apply()
-            newSalt
-        }
-    }
-
-    private fun pbkdf2(value: String, salt: String): String {
-        val spec = PBEKeySpec(
-            value.toCharArray(),
-            salt.toByteArray(Charsets.UTF_8),
-            PBKDF2_ITERATIONS,
-            PBKDF2_KEY_LENGTH_BITS
-        )
-        val bytes = SecretKeyFactory
-            .getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(spec)
-            .encoded
-        return "$PBKDF2_PREFIX$PBKDF2_ITERATIONS:${bytes.toHex()}"
-    }
-
-    private fun constantTimeEquals(left: String, right: String): Boolean {
-        return MessageDigest.isEqual(
-            left.toByteArray(Charsets.UTF_8),
-            right.toByteArray(Charsets.UTF_8)
-        )
-    }
-
-    private fun ByteArray.toHex(): String {
-        return joinToString(separator = "") { byte -> "%02x".format(byte) }
-    }
-
-    private fun isValidPasscode(passcode: String): Boolean {
-        return passcode.length == PASSCODE_LENGTH && passcode.all(Char::isDigit)
-    }
-
-    private fun normalizeRecoveryAnswer(answer: String): String {
-        return answer.trim().lowercase()
-    }
-
-    private fun createSecurePreferences(context: Context): SharedPreferences {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        return runCatching {
-            EncryptedSharedPreferences.create(
-                context,
-                ENCRYPTED_PREFERENCES_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        }.getOrElse { e ->
-            // FIX-1: Log the failure so it is visible in crash reports.
-            // We do NOT silently fall back to plain SharedPreferences — instead we
-            // attempt a keystore key rotation (delete + recreate) and retry once.
-            android.util.Log.e("AppSecurity", "EncryptedSharedPreferences creation failed: ${e.localizedMessage}", e)
-            runCatching {
-                // Attempt key rotation: delete the corrupted prefs file so it can be recreated cleanly
-                context.deleteSharedPreferences(ENCRYPTED_PREFERENCES_NAME)
-                val newMasterKey = MasterKey.Builder(context)
-                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                    .build()
-                EncryptedSharedPreferences.create(
-                    context,
-                    ENCRYPTED_PREFERENCES_NAME,
-                    newMasterKey,
-                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-                )
-            }.getOrElse { e2 ->
-                // Key rotation also failed — this device's keystore is broken.
-                // Security is degraded; log prominently and use plain prefs as last resort.
-                android.util.Log.e("AppSecurity", "Key rotation failed — security degraded: ${e2.localizedMessage}", e2)
-                context.getSharedPreferences(ENCRYPTED_PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val passed = secret.length <= 520 && verifier.matches(secret)
+        if (passed) {
+            if (attemptsStore.contains(failureKey) || attemptsStore.contains(untilKey)) {
+                check(attemptsStore.edit().remove(failureKey).remove(untilKey).commit())
             }
-        }
-    }
-
-    private fun migrateLegacyPreferencesIfNeeded() {
-        if (preferences.contains(KEY_PASSCODE_HASH) || !legacyPreferences.contains(KEY_PASSCODE_HASH)) {
             return
         }
-
-        preferences.edit().apply {
-            copyString(KEY_PASSCODE_HASH)
-            copyString(KEY_PASSCODE_SALT)
-            copyString(KEY_RECOVERY_QUESTION)
-            copyString(KEY_RECOVERY_ANSWER_HASH)
-            putBoolean(KEY_LOCK_ENABLED, legacyPreferences.getBoolean(KEY_LOCK_ENABLED, false))
-            putBoolean(KEY_BIOMETRIC_ENABLED, legacyPreferences.getBoolean(KEY_BIOMETRIC_ENABLED, false))
-            apply()
+        val attempts = (attemptsStore.getInt(failureKey, 0) + 1).coerceAtMost(10)
+        val seconds = when {
+            attempts >= 10 -> 600
+            attempts >= 7 -> 120
+            attempts >= 5 -> 30
+            else -> 0
         }
-
-        legacyPreferences.edit().clear().apply()
+        val lockoutUntil = System.currentTimeMillis() + seconds * 1000L
+        check(attemptsStore.edit().putInt(failureKey, attempts).putLong(untilKey, lockoutUntil).commit())
+        throw SecurityFlowException(if (seconds > 0) "Too many attempts. Try again in $seconds seconds."
+            else if (attempt == Attempt.PIN) "Incorrect PIN." else "Incorrect recovery answer.")
     }
 
-    private fun SharedPreferences.Editor.copyString(key: String) {
-        legacyPreferences.getString(key, null)?.let { putString(key, it) }
+    private fun localCredentials() = preferences.getString("credentials", null)?.let(SecurityCredentials::fromJson)
+
+    private fun decrypt(uid: String, key: String, remote: EncryptedSecurityBackup) =
+        SecurityCredentials.fromJson(SecurityBackupCipher.decrypt(uid, key, remote))
+
+    private fun availableLegacy(account: String): LegacySecurity? {
+        val encrypted = encryptedLegacyPreferences
+        val claimedBy = encrypted.getString("legacy_claim_uid", null)
+        if (claimedBy != null && claimedBy != account) return null
+        val source = if (encrypted.contains("passcode_hash")) encrypted else plainLegacyPreferences
+        val pinHash = source.getString("passcode_hash", null) ?: return null
+        val pinSalt = source.getString("passcode_salt", null).orEmpty()
+        val recoveryHash = source.getString("recovery_answer_hash", null)
+        val recoverySalt = source.getString("recovery_answer_salt", null) ?: pinSalt
+        val credentials = SecurityCredentials(
+            LocalVerifier(pinSalt, pinHash),
+            source.getString("recovery_question", null).orEmpty(),
+            recoveryHash?.let { LocalVerifier(recoverySalt, it) }
+        )
+        val question = credentials.question.takeIf {
+            credentials.recoveryAnswer?.canVerify == true && it.isNotBlank() &&
+                !it.equals("What is your email ID?", ignoreCase = true)
+        }
+        return LegacySecurity(source, credentials, question)
     }
+
+    private fun securePreferences(name: String): SharedPreferences = EncryptedSharedPreferences.create(
+        appContext, name,
+        MasterKey.Builder(appContext).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
+
+    private enum class Attempt { PIN, RECOVERY }
+    private data class LegacySecurity(
+        val source: SharedPreferences, val credentials: SecurityCredentials, val recoveryQuestion: String?
+    )
 
     private companion object {
-        const val LEGACY_PREFERENCES_NAME = "radafiq_security"
         const val ENCRYPTED_PREFERENCES_NAME = "radafiq_security_secure"
-        const val KEY_PASSCODE_HASH = "passcode_hash"
-        const val KEY_PASSCODE_SALT = "passcode_salt"
-        const val KEY_RECOVERY_ANSWER_SALT = "recovery_answer_salt"   // FIX-3: separate salt
-        const val KEY_LOCK_ENABLED = "lock_enabled"
-        const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
-        const val KEY_RECOVERY_QUESTION = "recovery_question"
-        const val KEY_RECOVERY_ANSWER_HASH = "recovery_answer_hash"
-        const val KEY_FAILED_ATTEMPTS = "failed_attempts"              // FIX-2: brute-force counter
-        const val KEY_LOCKED_UNTIL_MS = "locked_until_ms"             // FIX-2: lockout timestamp
-        const val PASSCODE_LENGTH = 6
-        const val MIN_RECOVERY_ANSWER_LENGTH = 3
-        const val PBKDF2_ITERATIONS = 150_000
-        const val PBKDF2_KEY_LENGTH_BITS = 256
-        const val PBKDF2_PREFIX = "pbkdf2:"
+        val legacyMigration = Mutex()
     }
 }
+
+internal fun normalizeRecoveryAnswer(answer: String): String = answer.trim().lowercase(Locale.ROOT)
+
+private fun isValidPasscode(passcode: String): Boolean = passcode.length == 6 && passcode.all { it in '0'..'9' }
+
+private fun newCredentials(passcode: String, question: String, answer: String): SecurityCredentials {
+    require(isValidPasscode(passcode) && question.isNotBlank() && question.length <= 256)
+    val normalized = normalizeRecoveryAnswer(answer)
+    require(normalized.length in 6..512)
+    return SecurityCredentials(LocalVerifier.create(passcode), question, LocalVerifier.create("recovery:$normalized"))
+}
+
+private data class SecurityCredentials(val pin: LocalVerifier, val question: String, val recoveryAnswer: LocalVerifier?) {
+    fun toJson(): String = JSONObject()
+        .put("pin", pin.toJson())
+        .put("question", question)
+        .put("answer", recoveryAnswer?.toJson())
+        .toString()
+
+    companion object {
+        fun fromJson(text: String): SecurityCredentials = JSONObject(text).let { value ->
+            SecurityCredentials(
+                LocalVerifier.fromJson(value.getJSONObject("pin")),
+                value.getString("question").also { require(it.length <= 256) },
+                value.optJSONObject("answer")?.let(LocalVerifier::fromJson)
+            )
+        }
+    }
+}
+
+private data class LocalVerifier(val salt: String, val hash: String) {
+    val canVerify: Boolean
+        get() = !hash.startsWith(OLD_PREFIX) || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
+    fun matches(secret: String): Boolean {
+        if (!canVerify) throw SecurityFlowException("This previous PIN needs Android 8 or later for verification.")
+        val candidate = when {
+            hash.startsWith(NEW_PREFIX) -> NEW_PREFIX + derive(secret, salt, "PBKDF2WithHmacSHA1", NEW_ITERATIONS, 160)
+            hash.startsWith(PREVIOUS_PREFIX) ->
+                PREVIOUS_PREFIX + derive(secret, salt, "PBKDF2WithHmacSHA1", NEW_ITERATIONS, 256)
+            hash.startsWith(OLD_PREFIX) -> OLD_PREFIX + derive(secret, salt, "PBKDF2WithHmacSHA256", 150_000, 256)
+            else -> MessageDigest.getInstance("SHA-256").digest("$salt:$secret".toByteArray()).toHex()
+        }
+        return MessageDigest.isEqual(hash.toByteArray(), candidate.toByteArray())
+    }
+
+    fun toJson(): JSONObject = JSONObject().put("salt", salt).put("hash", hash)
+
+    // The recovery answer has just been authenticated and is unchanged. Upgrade only older formats.
+    fun keepOrUpgrade(secret: String) = if (hash.startsWith(NEW_PREFIX)) this else create(secret)
+
+    companion object {
+        // Platform PBKDF2-HMAC-SHA1 is also available on Android 7. Android added SHA-256 PBKDF2 in API 26.
+        // A verifier uses one 160-bit output block at the full work factor.
+        private const val NEW_PREFIX = "pbkdf2-sha1:1300000:160:"
+        private const val PREVIOUS_PREFIX = "pbkdf2-sha1:1300000:"
+        private const val NEW_ITERATIONS = 1_300_000
+        private const val OLD_PREFIX = "pbkdf2:150000:"
+
+        fun create(secret: String): LocalVerifier {
+            val salt = ByteArray(16).also(SecureRandom()::nextBytes).toHex()
+            return LocalVerifier(salt, NEW_PREFIX + derive(secret, salt, "PBKDF2WithHmacSHA1", NEW_ITERATIONS, 160))
+        }
+
+        fun fromJson(value: JSONObject): LocalVerifier = LocalVerifier(value.getString("salt"), value.getString("hash")).also {
+            require(it.salt.length <= 64 && it.hash.isNotBlank() && it.hash.length <= 128)
+        }
+
+        private fun derive(secret: String, salt: String, algorithm: String, iterations: Int, bits: Int): String {
+            val saltBytes = salt.toByteArray(Charsets.UTF_8)
+            // Match the existing verifier byte for byte. Other passwords and legacy algorithms
+            // continue through the platform provider.
+            if (algorithm == "PBKDF2WithHmacSHA1" && iterations == NEW_ITERATIONS && isValidPasscode(secret)) {
+                OfflinePinKdf.derive(secret, saltBytes, bits / 8)?.let { bytes ->
+                    return try { bytes.toHex() } finally { bytes.fill(0) }
+                }
+            }
+            val spec = PBEKeySpec(secret.toCharArray(), saltBytes, iterations, bits)
+            return try {
+                SecretKeyFactory.getInstance(algorithm).generateSecret(spec).encoded.toHex()
+            } finally {
+                spec.clearPassword()
+            }
+        }
+    }
+}
+
+private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }

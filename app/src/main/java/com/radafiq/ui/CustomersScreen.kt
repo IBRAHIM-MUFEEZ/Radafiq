@@ -22,6 +22,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -172,6 +173,18 @@ private enum class TransactionTypeFilter(val label: String) {
     PERSON("Person")
 }
 
+private enum class SettlementFilter(val label: String) {
+    UNSETTLED("Unsettled"),
+    SETTLED("Settled"),
+    ALL("All");
+
+    fun includes(transaction: CustomerTransaction): Boolean = when (this) {
+        UNSETTLED -> !transaction.isSettled
+        SETTLED -> transaction.isSettled
+        ALL -> true
+    }
+}
+
 private sealed class CustomerListItem {
     data class Header(val letter: Char) : CustomerListItem()
     data class Customer(val summary: CustomerSummary) : CustomerListItem()
@@ -188,6 +201,7 @@ fun CustomersScreen(
     val customers by vm.customers.collectAsState()
     val deletedCustomers by vm.deletedCustomers.collectAsState()
     val syncStatus by vm.syncStatus.collectAsState()
+    val ledgerCloudState by vm.ledgerCloudState.collectAsState()
     var viewMode by rememberSaveable { mutableStateOf(CustomerViewMode.ACTIVE) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
 
@@ -308,14 +322,12 @@ fun CustomersScreen(
                             )
                         }
                     }
-                    if (syncStatus.message.isNotBlank()) {
-                        Text(
-                            syncStatus.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                        )
-                    }
+                    Text(
+                        if (isSyncing || syncStatus.state == MainViewModel.SyncState.ERROR) syncStatus.message else ledgerCloudState.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         CustomerViewMode.entries.forEachIndexed { index, mode ->
                             SegmentedButton(
@@ -1127,7 +1139,7 @@ fun CustomerListRow(customer: CustomerSummary, onClick: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun CustomerDetailScreen(
     customerId: String,
@@ -1135,7 +1147,8 @@ fun CustomerDetailScreen(
     vm: MainViewModel = viewModel(),
     onBack: () -> Unit,
     onOpenSavings: (String) -> Unit = {},
-    snackbarHostState: SnackbarHostState = SnackbarHostState()
+    snackbarHostState: SnackbarHostState = SnackbarHostState(),
+    focusedTransactionId: String = ""
 ) {
     val confirmation = rememberOperationConfirmation()
     val customers by vm.customers.collectAsState()
@@ -1156,10 +1169,16 @@ fun CustomerDetailScreen(
     var transactionToDelete by remember { mutableStateOf<CustomerTransaction?>(null) }
     var transactionFilter by remember { mutableStateOf(TransactionTypeFilter.ALL) }
     var showShareDialog by remember { mutableStateOf(false) }
+    var balanceSharePreview by remember(customerId) { mutableStateOf<String?>(null) }
     var showPaidBreakdown by remember { mutableStateOf(false) }
     var showAllHistory by remember { mutableStateOf(false) }
-    // Settled transactions are hidden by default; user can reveal them with the toggle chip
-    var showSettled by remember { mutableStateOf(false) }
+    val focusedTransaction = customer.transactions.firstOrNull { it.id == focusedTransactionId }
+    var settlementFilter by rememberSaveable(customerId, focusedTransactionId) {
+        mutableStateOf(if (focusedTransaction?.isSettled == true) SettlementFilter.SETTLED else SettlementFilter.UNSETTLED)
+    }
+    val showSettled = settlementFilter != SettlementFilter.UNSETTLED
+    val detailListState = rememberLazyListState()
+    var scrolledToTransaction by rememberSaveable(customerId, focusedTransactionId) { mutableStateOf(false) }
     // End date filter — when set, only transactions with transactionDate <= endDateFilter are shown
     var endDateFilter by remember { mutableStateOf<String?>(null) }
     var showingTransferTransaction by remember { mutableStateOf<CustomerTransaction?>(null) }
@@ -1177,7 +1196,7 @@ fun CustomerDetailScreen(
         }
     }
 
-    val filteredTransactions = remember(customer.snapshotVersion, transactionFilter, showSettled, endDateFilter) {
+    val filteredTransactions = remember(customer.snapshotVersion, transactionFilter, settlementFilter, endDateFilter, focusedTransactionId) {
         val edf = endDateFilter
         val predicate: ((CustomerTransaction) -> Boolean)? = when (transactionFilter) {
             TransactionTypeFilter.ALL -> null
@@ -1189,11 +1208,9 @@ fun CustomerDetailScreen(
         // BUG-35: Do NOT pre-sort here — buildGroupedTransactions handles sorting by group date/total.
         // Pre-sorting by individual amount before grouping produces incorrect group order for splits.
         val visible = customer.transactions
-            .filter { t -> t.isVisibleInTransactions(today) }
+            .filter { t -> t.id == focusedTransactionId || t.isVisibleInTransactions(today) }
             .filter { t -> edf == null || t.transactionDate <= edf }
-            // Hide fully-settled transactions from the list by default; the user can
-            // reveal them with the "Show settled" toggle chip below the filter row.
-            .filter { t -> showSettled || !t.isSettled }
+            .filter(settlementFilter::includes)
             .let { if (predicate == null) it else it.filter(predicate) }
         buildGroupedTransactions(visible)
     }
@@ -1215,28 +1232,9 @@ fun CustomerDetailScreen(
         })
     }
 
-    // Count of settled transactions that are currently hidden (for the toggle chip label)
-    val settledHiddenCount = remember(customer.snapshotVersion, transactionFilter, showSettled, endDateFilter) {
-        if (showSettled) 0
-        else {
-            val edf = endDateFilter
-            val predicate: ((CustomerTransaction) -> Boolean)? = when (transactionFilter) {
-                TransactionTypeFilter.ALL -> null
-                TransactionTypeFilter.BANK_ACCOUNT -> { t -> t.accountKind == AccountKind.BANK_ACCOUNT }
-                TransactionTypeFilter.CREDIT_CARD -> { t -> t.accountKind == AccountKind.CREDIT_CARD }
-                TransactionTypeFilter.PERSON -> { t -> t.accountKind == AccountKind.PERSON }
-            }
-            val today = LocalDate.now()
-            customer.transactions
-                .filter { t -> t.isVisibleInTransactions(today) && t.isSettled }
-                .filter { t -> edf == null || t.transactionDate <= edf }
-                .let { if (predicate == null) it else it.filter(predicate) }
-                .size
-        }
-    }
     val groupedTransactions = filteredTransactions
 
-    val customerDetailDisplayData = remember(customer.snapshotVersion, transactionFilter, showSettled, endDateFilter) {
+    val customerDetailDisplayData = remember(filteredTransactions) {
         val fd = filteredTransactions.sumOf { group ->
             group.splits.sumOf { split ->
                 if (split.isSettled) 0.0
@@ -1337,6 +1335,30 @@ fun CustomerDetailScreen(
     }
 
     val liveSummary = customer
+    val showsSavings = customer.savingsBalance > 0.0 || customer.savingsEntries.isNotEmpty()
+    val focusedGroupKey = filteredTransactions.firstOrNull { group ->
+        group.splits.any { it.id == focusedTransactionId }
+    }?.key
+    val tabHeaderOffset = with(LocalDensity.current) { 52.dp.roundToPx() }
+    if (focusedGroupKey != null && !scrolledToTransaction) {
+        val (_, byDate, dates) = customerDetailDisplayData
+        // Summary, history, settlement tabs and transaction filters, followed by date sections.
+        var targetIndex = 4 + (if (showsSavings) 1 else 0) + (if (accountBreakdowns.isNotEmpty()) 1 else 0)
+        for (date in dates) {
+            val rows = byDate.getValue(date)
+            val rowIndex = rows.indexOfFirst { it.first.key == focusedGroupKey }
+            targetIndex++
+            if (rowIndex >= 0) {
+                targetIndex += rowIndex
+                break
+            }
+            targetIndex += rows.size
+        }
+        LaunchedEffect(focusedGroupKey, targetIndex) {
+            detailListState.scrollToItem(targetIndex, scrollOffset = -tabHeaderOffset)
+            scrolledToTransaction = true
+        }
+    }
 
     RadafiqBackground {
         Scaffold(
@@ -1381,6 +1403,14 @@ fun CustomerDetailScreen(
                                 }
                             )
                             DropdownMenuItem(
+                                text = { Text("Share balance as text") },
+                                leadingIcon = { Icon(Icons.Filled.Share, null) },
+                                onClick = {
+                                    actionsOpen = false
+                                    balanceSharePreview = balanceShareMessage(customer.name, liveSummary.balance, LocalDate.now())
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Delete customer") },
                                 leadingIcon = { Icon(Icons.Filled.Delete, null) },
                                 onClick = {
@@ -1400,6 +1430,7 @@ fun CustomerDetailScreen(
         ) { padding ->
             Box(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
+                    state = detailListState,
                     modifier = Modifier
                         .fillMaxSize()
                         .radafiqScrollBackground()
@@ -1443,7 +1474,7 @@ fun CustomerDetailScreen(
                 }
 
                 // Savings balance chip (only if there are savings)
-                if (customer.savingsBalance > 0.0 || customer.savingsEntries.isNotEmpty()) {
+                if (showsSavings) {
                     item(key = "savings_${customer.snapshotVersion}") {
                         AccentValueRow(
                             label = "Savings Balance",
@@ -1633,6 +1664,24 @@ fun CustomerDetailScreen(
                     }
                 }
 
+                stickyHeader(key = "settlement-tabs") {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)
+                    ) {
+                        SettlementFilter.entries.forEachIndexed { index, filter ->
+                            SegmentedButton(
+                                selected = settlementFilter == filter,
+                                onClick = {
+                                    settlementFilter = filter
+                                    selectedTransactionIds = emptySet()
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index, SettlementFilter.entries.size),
+                                label = { Text(filter.label) }
+                            )
+                        }
+                    }
+                }
+
                 // Filter chips
                 item {
                     Row(
@@ -1733,37 +1782,6 @@ fun CustomerDetailScreen(
                                 androidx.compose.material3.DatePicker(state = datePickerState)
                             }
                         }
-                        // Settled visibility toggle chip
-                        val chipLabel = if (showSettled) "Hide Settled"
-                                        else if (settledHiddenCount > 0) "$settledHiddenCount Settled"
-                                        else null
-                        if (chipLabel != null || showSettled) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(
-                                        if (showSettled) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                                    )
-                                    .border(
-                                        1.dp,
-                                        if (showSettled) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
-                                        RoundedCornerShape(999.dp)
-                                    )
-                                    .clickable { showSettled = !showSettled }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = if (showSettled) "Hide Settled" else "${settledHiddenCount} Settled",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (showSettled) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
                         // Select mode toggle
                         Row(
                             modifier = Modifier
@@ -1824,53 +1842,59 @@ fun CustomerDetailScreen(
                         // Transactions under this date
                         val groupsForDate = byDate[date] ?: emptyList()
                         items(groupsForDate, key = { (group, _) -> group.key }) { (group, runningBal) ->
-                            if (group.splits.size > 1) {
-                                val allSplitIds = group.splits.map { it.id }
-                                val allSel = selectMode && allSplitIds.all { it in selectedTransactionIds }
-                                SplitTransactionRow(
-                                    group = group,
-                                    runningBalance = runningBal,
-                                    onDeleteAll = { vm.deleteSplitTransactions(customer.id, group.key) },
-                                    onSettledChangeAll = { settled ->
-                                        vm.setTransactionsSettled(group.splits.map { it.id }, settled)
-                                    },
-                                    onSettledChange = { txnId, settled -> vm.toggleTransactionSettled(txnId, settled) },
-                                    onPartialPayment = { txnId, amount -> vm.addPartialPayment(txnId, amount) },
-                                    onEditSplit = { transactionToEdit = it },
-                                    onTransfer = { showingTransferTransaction = group.splits.first() },
-                                    onViewTransferHistory = { showingTransferHistoryForTxn = group.splits.first().id },
-                                    selectMode = selectMode,
-                                    isSelected = allSel,
-                                    onToggleSelect = {
-                                        selectedTransactionIds = if (allSel) {
-                                            selectedTransactionIds - allSplitIds.toSet()
-                                        } else {
-                                            selectedTransactionIds + allSplitIds.toSet()
+                            val focusModifier = if (group.key == focusedGroupKey) {
+                                Modifier.border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+                                    .padding(3.dp)
+                            } else Modifier
+                            Box(modifier = focusModifier.fillMaxWidth()) {
+                                if (group.splits.size > 1) {
+                                    val allSplitIds = group.splits.map { it.id }
+                                    val allSel = selectMode && allSplitIds.all { it in selectedTransactionIds }
+                                    SplitTransactionRow(
+                                        group = group,
+                                        runningBalance = runningBal,
+                                        onDeleteAll = { vm.deleteSplitTransactions(customer.id, group.key) },
+                                        onSettledChangeAll = { settled ->
+                                            vm.setTransactionsSettled(group.splits.map { it.id }, settled)
+                                        },
+                                        onSettledChange = { txnId, settled -> vm.toggleTransactionSettled(txnId, settled) },
+                                        onPartialPayment = { txnId, amount -> vm.addPartialPayment(txnId, amount) },
+                                        onEditSplit = { transactionToEdit = it },
+                                        onTransfer = { showingTransferTransaction = group.splits.first() },
+                                        onViewTransferHistory = { showingTransferHistoryForTxn = group.splits.first().id },
+                                        selectMode = selectMode,
+                                        isSelected = allSel,
+                                        onToggleSelect = {
+                                            selectedTransactionIds = if (allSel) {
+                                                selectedTransactionIds - allSplitIds.toSet()
+                                            } else {
+                                                selectedTransactionIds + allSplitIds.toSet()
+                                            }
                                         }
-                                    }
-                                )
-                            } else {
-                                val transaction = group.splits.first()
-                                val txnId = transaction.id
-                                TransactionRow(
-                                    transaction = transaction,
-                                    runningBalance = runningBal,
-                                    onEdit = { transactionToEdit = transaction },
-                                    onDelete = { transactionToDelete = transaction },
-                                    onSettledChange = { vm.toggleTransactionSettled(transaction.id, it) },
-                                    onPartialPayment = { amount -> vm.addPartialPayment(transaction.id, amount) },
-                                    onTransfer = { showingTransferTransaction = transaction },
-                                    onViewTransferHistory = { showingTransferHistoryForTxn = txnId },
-                                    selectMode = selectMode,
-                                    isSelected = txnId in selectedTransactionIds,
-                                    onToggleSelect = {
-                                        selectedTransactionIds = if (txnId in selectedTransactionIds) {
-                                            selectedTransactionIds - txnId
-                                        } else {
-                                            selectedTransactionIds + txnId
+                                    )
+                                } else {
+                                    val transaction = group.splits.first()
+                                    val txnId = transaction.id
+                                    TransactionRow(
+                                        transaction = transaction,
+                                        runningBalance = runningBal,
+                                        onEdit = { transactionToEdit = transaction },
+                                        onDelete = { transactionToDelete = transaction },
+                                        onSettledChange = { vm.toggleTransactionSettled(transaction.id, it) },
+                                        onPartialPayment = { amount -> vm.addPartialPayment(transaction.id, amount) },
+                                        onTransfer = { showingTransferTransaction = transaction },
+                                        onViewTransferHistory = { showingTransferHistoryForTxn = txnId },
+                                        selectMode = selectMode,
+                                        isSelected = txnId in selectedTransactionIds,
+                                        onToggleSelect = {
+                                            selectedTransactionIds = if (txnId in selectedTransactionIds) {
+                                                selectedTransactionIds - txnId
+                                            } else {
+                                                selectedTransactionIds + txnId
+                                            }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }
@@ -2157,6 +2181,10 @@ fun CustomerDetailScreen(
             customer = customer,
             onDismiss = { showShareDialog = false }
         )
+    }
+
+    balanceSharePreview?.let { preview ->
+        ShareBalanceAsTextDialog(message = preview, onDismiss = { balanceSharePreview = null })
     }
 
     if (showPaidBreakdown) {

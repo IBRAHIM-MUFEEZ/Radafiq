@@ -13,7 +13,20 @@ enum class LedgerAction(val label: String) {
     CUSTOMER_DELETED("Customer permanently deleted"),
     TRANSACTION_ADDED("Transaction added"),
     TRANSACTION_EDITED("Transaction edited"),
-    TRANSACTION_REMOVED("Transaction removed")
+    TRANSACTION_REMOVED("Transaction removed"),
+    TRANSACTION_TRANSFERRED("Transaction transferred"),
+    TRANSACTION_PARTIALLY_SETTLED("Partial payment"),
+    TRANSACTION_SETTLED("Transaction settled"),
+    TRANSACTION_REOPENED("Transaction reopened");
+
+    val isTransactionEvent: Boolean
+        get() = this in setOf(TRANSACTION_ADDED, TRANSACTION_EDITED, TRANSACTION_REMOVED, TRANSACTION_TRANSFERRED,
+            TRANSACTION_PARTIALLY_SETTLED, TRANSACTION_SETTLED, TRANSACTION_REOPENED)
+}
+
+sealed interface LedgerActivityDestination {
+    data class Transaction(val customerId: String, val transactionId: String, val isSettled: Boolean) : LedgerActivityDestination
+    data class Unavailable(val message: String) : LedgerActivityDestination
 }
 
 data class LedgerChange(val field: String, val oldValue: String, val newValue: String) {
@@ -69,16 +82,36 @@ data class LedgerActivity(
     val amount: Double?,
     val transactionCount: Int,
     val occurredAt: Instant,
-    val changes: List<LedgerChange> = emptyList()
+    val changes: List<LedgerChange> = emptyList(),
+    val transactionIds: List<String> = emptyList(),
+    val customerId: String = "",
+    val accountId: String = "",
+    val accountName: String = "",
+    val paymentDate: String = "",
+    val amountSettled: Double? = null,
+    val accountWasStored: Boolean = false,
+    val fromCustomerName: String = "",
+    val toCustomerName: String = ""
 ) {
     fun detailLines(formatMoney: (Double) -> String): List<String> = buildList {
-        if (action != LedgerAction.CUSTOMER_RENAMED && customerName.isNotBlank()) add(customerName)
+        if (action == LedgerAction.TRANSACTION_TRANSFERRED) {
+            add("From · $fromCustomerName")
+            add("To · $toCustomerName")
+        } else if (action != LedgerAction.CUSTOMER_RENAMED && customerName.isNotBlank()) {
+            add(customerName)
+        }
         val transaction = listOfNotNull(
             transactionName.takeIf { it.isNotBlank() },
             amount?.takeIf { changes.none { change -> change.field == "Amount" } }?.let(formatMoney),
             "${transactionCount} entries".takeIf { transactionCount > 1 }
         ).joinToString(" · ")
         if (transaction.isNotEmpty()) add(transaction)
+        if (accountName.isNotBlank()) add(accountName)
+        amountSettled?.let { add("${formatMoney(it)} settled") }
+        if (paymentDate.isNotBlank()) {
+            val date = runCatching { java.time.LocalDate.parse(paymentDate).format(paymentDateFormat) }.getOrDefault(paymentDate)
+            add(if (action == LedgerAction.TRANSACTION_REOPENED) "Reopened on $date" else "Payment date · $date")
+        }
         changes.forEach { add(it.description) }
     }
 
@@ -87,5 +120,6 @@ data class LedgerActivity(
 
     companion object {
         private val activityTime = DateTimeFormatter.ofPattern("dd MMM uuuu, HH:mm:ss 'UTC'xxx", Locale.getDefault())
+        private val paymentDateFormat = DateTimeFormatter.ofPattern("dd MMM uuuu", Locale.getDefault())
     }
 }

@@ -4,6 +4,7 @@ import com.google.firebase.Timestamp
 import com.radafiq.data.models.BackupRecord
 import com.radafiq.data.models.BackupTransactionHistory
 import com.radafiq.data.models.FirestoreBackupPayload
+import com.radafiq.data.security.EncryptedSecurityBackup
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import org.json.JSONArray
@@ -28,7 +29,19 @@ object BackupJsonSerializer {
         result.toString(Charsets.UTF_8.name())
     }
 
-    fun toJson(payload: FirestoreBackupPayload): String {
+    fun toJson(payload: FirestoreBackupPayload): String = encode(payload, null)
+
+    internal fun toDriveJson(payload: FirestoreBackupPayload, security: EncryptedSecurityBackup?): String =
+        encode(payload, security)
+
+    internal fun readDriveSecurity(json: String): EncryptedSecurityBackup? {
+        val section = JSONObject(json).optJSONObject("androidSecurity") ?: return null
+        return EncryptedSecurityBackup(
+            section.getString("revision"), section.getString("nonce"), section.getString("ciphertext")
+        )
+    }
+
+    private fun encode(payload: FirestoreBackupPayload, security: EncryptedSecurityBackup?): String {
         return JSONObject().apply {
             put("version", payload.version)
             put("exportedAt", payload.exportedAt)
@@ -40,6 +53,10 @@ object BackupJsonSerializer {
             put("payments", recordsToJson(payload.payments))
             put("savings", recordsToJson(payload.savings))
             put("activityLog", recordsToJson(payload.activityLog))
+            if (security != null) put("androidSecurity", JSONObject()
+                .put("revision", security.revision)
+                .put("nonce", security.nonce)
+                .put("ciphertext", security.ciphertext))
             if (payload.transactionHistory.isNotEmpty()) {
                 put("transactionHistory", JSONArray().apply {
                     payload.transactionHistory.forEach { history ->

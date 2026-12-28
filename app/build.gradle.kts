@@ -11,6 +11,14 @@ android {
 
     // ✅ Updated (important)
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 
     defaultConfig {
         applicationId = "com.radafiq"
@@ -51,6 +59,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            versionNameSuffix = "-private-statements"
         }
     }
 
@@ -62,6 +71,7 @@ android {
 
     buildFeatures {
         compose = true
+        prefab = true
     }
 
     testOptions {
@@ -81,6 +91,9 @@ android {
 androidComponents {
     beforeVariants { variant ->
         (variant as? HasUnitTestBuilder)?.enableUnitTest = true
+    }
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.outputs.forEach { it.versionCode.set(6) }
     }
 }
 
@@ -177,6 +190,7 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     // FIX-22: Updated security-crypto (1.1.0-alpha06 has key rotation fixes)
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("io.github.vvb2060.ndk:boringssl:20251124")
 
     // Firebase
     implementation(platform("com.google.firebase:firebase-bom:33.7.0"))

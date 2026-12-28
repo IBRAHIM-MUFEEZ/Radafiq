@@ -9,10 +9,20 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
 import com.radafiq.data.backup.BackupJsonSerializer
 import com.radafiq.data.models.BackupRecord
+import com.radafiq.data.models.AppData
 import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.FirestoreBackupPayload
 import com.radafiq.data.models.LedgerAction
+import com.radafiq.data.models.LedgerActivityDestination
 import com.radafiq.data.repository.FirebaseRepository
+import com.radafiq.data.repository.LedgerCloudState
+import com.radafiq.viewmodel.MainViewModel
+import androidx.lifecycle.ViewModelStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import java.time.ZoneOffset
 import java.util.UUID
 import kotlinx.coroutines.async
@@ -59,6 +69,101 @@ class FirebaseLedgerRegressionTest {
     fun closeClient() {
         if (::db.isInitialized) runBlocking { withTimeout(10_000) { db.terminate().await() } }
         if (::app.isInitialized) app.delete()
+    }
+
+    @Test
+    fun dashboardWithAnEmptyCacheWaitsForRealTotalsInsteadOfPublishingZero() = runBlocking {
+        withTimeout(30_000) {
+            // Use a different Firestore client to create a populated server ledger without warming this cache.
+            val runner = InstrumentationRegistry.getInstrumentation()
+            val writerApp = FirebaseApp.initializeApp(runner.targetContext, app.options, UUID.randomUUID().toString())
+            val writer = FirebaseFirestore.getInstance(writerApp)
+            writer.useEmulator("10.0.2.2", checkNotNull(InstrumentationRegistry.getArguments().getString("localFirestorePort")).toInt())
+            val store = ViewModelStore()
+            try {
+                val serverRepository = FirebaseRepository(writer, owner)
+                val customer = serverRepository.addCustomer("Fixture")
+                serverRepository.addTransaction(customer, "Fixture entry", "card", "Card", AccountKind.CREDIT_CARD,
+                    "Fixture", 725.0, "2026-12-24")
+                db.disableNetwork().await()
+                val vm = withContext(Dispatchers.Main) {
+                    MainViewModel(repository).also { store.put("ledger", it); it.openLedger() }
+                }
+                vm.ledgerCloudState.first { it == LedgerCloudState.CACHED }
+                assertEquals(0L, vm.aggregates.value.snapshotVersion)
+                db.enableNetwork().await()
+                val firstReady = vm.aggregates.first { it.snapshotVersion > 0 }
+                assertEquals(725.0, firstReady.cardTotals.balance, 0.01)
+            } finally {
+                withContext(Dispatchers.Main) { store.clear() }
+                writer.terminate().await()
+                writerApp.delete()
+            }
+        }
+    }
+
+    @Test
+    fun confirmedEmptyLedgerIsAllowedToShowZero() = runBlocking {
+        withTimeout(20_000) {
+            val first = MutableStateFlow<AppData?>(null)
+            val listeners = repository.listenAllData { first.value = it }
+            try {
+                assertTrue(checkNotNull(first.first { it != null }).customers.isEmpty())
+            } finally {
+                listeners.forEach { it.remove() }
+            }
+        }
+    }
+
+    @Test
+    fun liveStatusTracksCachePendingWriteAndServerAcknowledgement() = runBlocking {
+        withTimeout(30_000) {
+            val ref = root().collection("customers").document("fixture")
+            ref.set(mapOf("name" to "Fixture")).await()
+            val status = MutableStateFlow(LedgerCloudState.CONNECTING)
+            val renders = AtomicInteger()
+            val listeners = repository.listenAllData({ status.value = it }) { renders.incrementAndGet() }
+            try {
+                status.first { it == LedgerCloudState.CURRENT }
+                while (renders.get() == 0) delay(10)
+                val initial = renders.get()
+                db.disableNetwork().await()
+                status.first { it == LedgerCloudState.CACHED }
+                assertEquals(initial, renders.get())
+                val write = ref.update("name", "Updated fixture")
+                status.first { it == LedgerCloudState.PENDING }
+                db.enableNetwork().await()
+                write.await()
+                status.first { it == LedgerCloudState.CURRENT }
+                assertEquals(initial + 1, renders.get())
+            } finally {
+                listeners.forEach { it.remove() }
+            }
+        }
+    }
+
+    @Test
+    fun backupPreservesSettlementAndTransferHistoryAcrossReadBatches() = runBlocking {
+        withTimeout(120_000) {
+            val batch = db.batch()
+            val ids = (1..25).map { "fixture-$it" }
+            ids.forEach { id ->
+                val transaction = root().collection("transactions").document(id)
+                batch.set(transaction, mapOf("name" to id, "amount" to 20.0))
+                batch.set(transaction.collection("settlementHistory").document("s"), mapOf("note" to "settled-$id"))
+                batch.set(transaction.collection("transferHistory").document("t"), mapOf("note" to "transfer-$id"))
+            }
+            batch.commit().await()
+            val backup = repository.exportBackup()
+            assertEquals(ids.toSet(), backup.transactionHistory.map { it.transactionId }.toSet())
+            backup.transactionHistory.forEach { history ->
+                assertEquals("settled-${history.transactionId}", history.settlements.single().fields["note"])
+                assertEquals("transfer-${history.transactionId}", history.transfers.single().fields["note"])
+            }
+            recordSamples("emulator_25_transaction_export_and_json", 5) {
+                check(BackupJsonSerializer.toJson(repository.exportBackup()).isNotEmpty())
+            }
+        }
     }
 
     @Test
@@ -167,6 +272,154 @@ class FirebaseLedgerRegressionTest {
     }
 
     @Test
+    fun groupedTransfersLogOneAmountAndFollowTheOriginalTransaction() = runBlocking {
+        withTimeout(50_000) {
+            val source = repository.addCustomer("Source customer")
+            val destination = repository.addCustomer("Destination customer")
+            val other = repository.addCustomer("Different customer")
+            val transactions = root().collection("transactions")
+            val group = mapOf(
+                "customerId" to source, "customerName" to "Source customer", "transactionName" to "Supplies",
+                "accountId" to "card_sbi", "accountName" to "SBI", "transactionDate" to "2026-12-24",
+                "splitGroupId" to "group"
+            )
+            db.batch()
+                .set(transactions.document("a-sibling"), group + ("amount" to 700.0) + ("isSettled" to true))
+                .set(transactions.document("z-original"), group + ("amount" to 1800.0))
+                .commit().await()
+
+            repository.transferTransaction("z-original", destination, "Stale destination", source, "Stale source")
+            val transfer = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_TRANSFERRED }
+            assertEquals(listOf("z-original", "a-sibling"), transfer.transactionIds)
+            assertEquals(2500.0, transfer.amount)
+            assertEquals(2, transfer.transactionCount)
+            assertEquals("From · Source customer", transfer.detailLines { "₹${it.toInt()}" }[0])
+            assertEquals("To · Destination customer", transfer.detailLines { "₹${it.toInt()}" }[1])
+            assertEquals(LedgerActivityDestination.Transaction(destination, "z-original", false),
+                repository.resolveActivityTransaction(transfer))
+            for (id in transfer.transactionIds) {
+                val row = transactions.document(id)
+                assertEquals(destination, row.get(Source.SERVER).await().getString("customerId"))
+                val time = checkNotNull(row.collection("transferHistory").document(transfer.id)
+                    .get(Source.SERVER).await().getTimestamp("timestamp"))
+                assertEquals(time.seconds, transfer.occurredAt.epochSecond)
+                assertEquals(time.nanoseconds, transfer.occurredAt.nano)
+            }
+
+            repository.transferTransaction("z-original", destination, "Destination customer", source, "Source customer")
+            assertTrue(runCatching {
+                repository.transferTransaction("z-original", other, "Different customer", source, "Source customer")
+            }.isFailure)
+            assertEquals(1, repository.getActivityLog().count { it.action == LedgerAction.TRANSACTION_TRANSFERRED })
+            repository.toggleTransactionSettled("z-original", true, "2026-12-25")
+            repository.transferTransaction("z-original", source, "Source customer", destination, "Destination customer")
+            assertEquals(LedgerActivityDestination.Transaction(source, "z-original", true),
+                repository.resolveActivityTransaction(transfer))
+            val entries = repository.getActivityLog()
+            assertTrue(entries.any {
+                it.action == LedgerAction.TRANSACTION_TRANSFERRED && it.fromCustomerName == "Destination customer" &&
+                    it.toCustomerName == "Source customer" && it.amount == 2500.0
+            })
+            val json = BackupJsonSerializer.toDriveJson(repository.exportBackup(), null)
+            val restored = FirebaseRepository(db, "$owner-transfer-copy")
+            restored.restoreBackup(BackupJsonSerializer.fromJson(json))
+            assertEquals(entries, restored.getActivityLog())
+            assertEquals(LedgerActivityDestination.Transaction(source, "z-original", true),
+                restored.resolveActivityTransaction(transfer))
+        }
+    }
+
+    @Test
+    fun offlineTransferQueuesItsActivityUntilFirestoreReconnects() = runBlocking {
+        withTimeout(30_000) {
+            val source = repository.addCustomer("Offline source")
+            val destination = repository.addCustomer("Offline destination")
+            repository.addTransaction(source, "Offline fixture", "card_sbi", "SBI", AccountKind.CREDIT_CARD,
+                "Offline source", 450.0, "2026-12-24")
+            val row = root().collection("transactions").get(Source.SERVER).await().documents.single()
+            root().collection("customers").get(Source.SERVER).await()
+            db.disableNetwork().await()
+            val transfer = async {
+                repository.transferTransaction(row.id, destination, "Offline destination", source, "Offline source")
+            }
+            try {
+                while (row.reference.get(Source.CACHE).await().getString("customerId") != destination) delay(50)
+                assertFalse(transfer.isCompleted)
+            } finally {
+                db.enableNetwork().await()
+            }
+            transfer.await()
+            val entry = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_TRANSFERRED }
+            assertEquals(450.0, entry.amount)
+            assertEquals(LedgerActivityDestination.Transaction(destination, row.id, false),
+                repository.resolveActivityTransaction(entry))
+        }
+    }
+
+    @Test
+    fun activityLogRecordsEachPaymentAndFollowsTheTransactionCurrentStatus() = runBlocking {
+        withTimeout(30_000) {
+            val originalCustomer = repository.addCustomer("Payment fixture")
+            val accountId = "stored-card"
+            val account = root().collection("accounts").document(accountId)
+            account.set(mapOf("name" to "Fixture card", "accountType" to "credit_card")).await()
+            repository.addTransaction(originalCustomer, "Equipment", accountId, "Fixture card", AccountKind.CREDIT_CARD,
+                "Payment fixture", 2500.0, "2026-12-20")
+            val txnId = root().collection("transactions").get(Source.SERVER).await().documents.single().id
+            val added = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_ADDED }
+            assertEquals(listOf(txnId), added.transactionIds)
+
+            repository.addPartialPayment(txnId, 500.0, "2026-12-21")
+            val partial = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_PARTIALLY_SETTLED }
+            assertEquals(500.0, partial.amountSettled)
+            assertEquals("2026-12-21", partial.paymentDate)
+            assertEquals("Equipment", partial.transactionName)
+            assertEquals("Fixture card", partial.accountName)
+            assertTrue(partial.detailLines { "₹${it.toInt()}" }.contains("₹500 settled"))
+            assertTrue(partial.formattedTime(ZoneOffset.UTC).contains(Regex("\\d{2}:\\d{2}:\\d{2}")))
+            val history = root().collection("transactions").document(txnId)
+                .collection("settlementHistory").document(partial.id).get(Source.SERVER).await()
+            val timestamp = checkNotNull(history.getTimestamp("timestamp"))
+            assertEquals(timestamp.seconds, partial.occurredAt.epochSecond)
+            assertEquals(timestamp.nanoseconds, partial.occurredAt.nano)
+            assertEquals(LedgerActivityDestination.Transaction(originalCustomer, txnId, false),
+                repository.resolveActivityTransaction(partial))
+
+            repository.applyAccountPayment(originalCustomer, accountId, listOf(txnId), 2000.0, "2026-12-22")
+            repository.toggleTransactionSettled(txnId, true, "2026-12-22")
+            val full = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_SETTLED }
+            assertEquals(2000.0, full.amountSettled)
+            assertEquals(LedgerActivityDestination.Transaction(originalCustomer, txnId, true),
+                repository.resolveActivityTransaction(partial))
+
+            repository.toggleTransactionSettled(txnId, false, "2026-12-23")
+            val reopened = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_REOPENED }
+            assertEquals(null, reopened.amountSettled)
+            val transferCustomer = repository.addCustomer("New owner")
+            repository.transferTransaction(txnId, transferCustomer, "New owner", originalCustomer, "Payment fixture")
+            assertEquals(LedgerActivityDestination.Transaction(transferCustomer, txnId, false),
+                repository.resolveActivityTransaction(full))
+
+            account.delete().await()
+            assertEquals(LedgerActivityDestination.Unavailable("This account has been deleted."),
+                repository.resolveActivityTransaction(full))
+            account.set(mapOf("name" to "Fixture card")).await()
+            repository.deleteCustomer(transferCustomer, "New owner")
+            assertEquals(LedgerActivityDestination.Unavailable("This customer account has been deleted."),
+                repository.resolveActivityTransaction(full))
+            repository.permanentlyDeleteCustomer(transferCustomer, "New owner")
+            val removed = repository.getActivityLog().single { it.action == LedgerAction.TRANSACTION_REMOVED }
+            assertEquals(LedgerActivityDestination.Unavailable("This customer account has been deleted."),
+                repository.resolveActivityTransaction(removed))
+
+            val archive = BackupJsonSerializer.fromJson(BackupJsonSerializer.toJson(repository.exportBackup()))
+            val restored = FirebaseRepository(db, "$owner-payment-log-copy")
+            restored.restoreBackup(archive)
+            assertEquals(repository.getActivityLog(), restored.getActivityLog())
+        }
+    }
+
+    @Test
     fun activityLogTracksCommittedCustomerAndTransactionChanges() = runBlocking {
         withTimeout(30_000) {
             val customerId = repository.addCustomer("Meera")
@@ -252,6 +505,7 @@ class FirebaseLedgerRegressionTest {
             assertTrue(failed.isFailure)
             assertFalse(first.get().await().getBoolean("isSettled") == true)
             assertTrue(first.collection("settlementHistory").get().await().isEmpty)
+            assertTrue(repository.getActivityLog().isEmpty())
 
             repository.applyAccountPayment("customer", "card", ids, 100.0, date)
 
@@ -259,6 +513,15 @@ class FirebaseLedgerRegressionTest {
             assertEquals(25.0, requireNotNull(second.get().await().getDouble("partialPaidAmount")), 0.0)
             assertEquals(1, first.collection("settlementHistory").get().await().size())
             assertEquals(1, second.collection("settlementHistory").get().await().size())
+            val allocations = repository.getActivityLog().associateBy { it.transactionIds.single() }
+            assertEquals(75.0, allocations.getValue(first.id).amountSettled)
+            assertEquals(25.0, allocations.getValue(second.id).amountSettled)
+            repository.addPartialPayment(second.id, 50.0, date)
+            assertTrue(second.get().await().getBoolean("isSettled") == true)
+            val finalPayment = repository.getActivityLog().single {
+                it.transactionIds == listOf(second.id) && it.action == LedgerAction.TRANSACTION_SETTLED
+            }
+            assertEquals(50.0, finalPayment.amountSettled)
         }
     }
 

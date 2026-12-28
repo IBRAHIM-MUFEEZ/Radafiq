@@ -13,7 +13,6 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.view.WindowManager
 import androidx.core.content.FileProvider
-import com.radafiq.data.models.AccountKind
 import com.radafiq.data.models.CustomerSettlementEntry
 import com.radafiq.data.models.CustomerSummary
 import com.radafiq.data.models.CustomerTransaction
@@ -64,6 +63,7 @@ internal class StatementImageRenderer(
         lateinit var canvas: Canvas
         var y = 0f
         var section = ""
+        val transactionHeading = if (includeSettled) "All transactions" else "Unsettled transactions"
 
         fun newPage(): Canvas {
             val page = Bitmap.createBitmap(viewport.width, viewport.height, Bitmap.Config.ARGB_8888)
@@ -103,11 +103,11 @@ internal class StatementImageRenderer(
             section = label
             heading()
         }
-        fun entry(name: String, detail: String, amount: String, status: String, accent: Int) {
+        fun entry(name: String, detail: String, amount: String, status: String, accent: Int, date: String = "") {
             if (y + 76f > height - 26f) {
                 savePage()
                 canvas = newPage()
-                heading()
+                if (section != transactionHeading) heading()
             }
             val valueWidth = (width - 2 * edge) * 0.44f
             val labelWidth = width - 2 * edge - valueWidth - 16f
@@ -119,6 +119,9 @@ internal class StatementImageRenderer(
             text(canvas, detail, left, y + 36f, labelWidth, 11f, style.mutedText, style.body, lines = 2)
             text(canvas, amount, right, y, valueWidth, 14f, accent, style.emphasis, alignRight = true)
             text(canvas, status, right, y + 24f, valueWidth, 11f, style.mutedText, style.body, lines = 2, alignRight = true)
+            if (date.isNotBlank()) {
+                text(canvas, formatDisplayDate(date), right, y + 50f, valueWidth, 11f, style.mutedText, style.body, alignRight = true)
+            }
             y += 70f
             line(canvas, y)
             y += 6f
@@ -138,36 +141,26 @@ internal class StatementImageRenderer(
                 text(canvas, formatMoney(amount), x + 6f, y + 26f, metricWidth - 12f, 13f, style.text, style.emphasis, lines = 2)
             }
             y += 72f
-            var date = ""
+            if (rows.isNotEmpty()) beginSection(transactionHeading)
             for (row in rows) {
                 coroutineContext.ensureActive()
                 val transaction = row.transactions.first()
-                if (date != transaction.transactionDate || section.isEmpty()) {
-                    date = transaction.transactionDate
-                    val label = if (includeSettled) "All transactions" else "Unsettled transactions"
-                    beginSection(if (date.isBlank()) label else "$label · ${formatDisplayDate(date)}")
-                }
                 val settled = row.transactions.all { it.isSettled }
-                val account = if (row.transactions.size > 1) "${row.transactions.size} split entries" else transaction.accountName
-                val accent = if (settled) style.primary else when (transaction.accountKind) {
-                    AccountKind.BANK_ACCOUNT -> style.primary
-                    AccountKind.CREDIT_CARD -> style.warning
-                    AccountKind.PERSON -> style.secondary
-                }
                 val payment = when {
                     settled -> "Paid and cleared"
                     row.transactions.any { it.isSettled || it.partialPaidAmount > 0.0 } -> "Partially paid"
                     else -> "Pending collection"
                 }
-                entry(transaction.name, "$account · $payment", formatMoney(row.amount),
-                    "Bal. ${formatMoney(row.runningBalance)}", accent)
+                val details = if (row.transactions.size > 1) "${row.transactions.size} split entries · $payment" else payment
+                entry(transaction.name, details, formatMoney(row.amount),
+                    "Bal. ${formatMoney(row.runningBalance)}", style.primary, transaction.transactionDate)
             }
             if (rows.isEmpty()) beginSection("No transactions")
             if (installments.isNotEmpty()) {
                 beginSection("EMI schedule")
                 for (installment in installments) {
                     coroutineContext.ensureActive()
-                    entry(installment.name, installment.accountName, formatMoney(installment.amount),
+                    entry(installment.name, "", formatMoney(installment.amount),
                         installment.dueDate.takeIf { it.isNotBlank() }?.let { "Due ${formatDisplayDate(it)}" }.orEmpty(),
                         style.primary)
                 }
@@ -184,7 +177,7 @@ internal class StatementImageRenderer(
                 for (saving in savings) {
                     coroutineContext.ensureActive()
                     val deposit = saving.type == SavingsType.DEPOSIT
-                    entry(if (deposit) "Deposit" else "Withdrawal", saving.note.ifBlank { saving.bankAccountName },
+                    entry(if (deposit) "Deposit" else "Withdrawal", saving.note,
                         formatMoney(saving.amount), formatDisplayDate(saving.date), if (deposit) style.primary else style.warning)
                 }
             }

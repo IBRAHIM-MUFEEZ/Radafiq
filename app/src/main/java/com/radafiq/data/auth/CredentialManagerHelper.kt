@@ -4,6 +4,7 @@ import android.accounts.Account
 import android.content.Context
 import android.content.Intent
 import androidx.credentials.CredentialManager
+import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
@@ -13,13 +14,12 @@ import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withContext
 
 object CredentialManagerHelper {
 
@@ -38,6 +38,30 @@ object CredentialManagerHelper {
 
     /** Signs in via Credential Manager, signs into Firebase Auth, returns combined result. */
     suspend fun signIn(context: Context): Result<SignInResult> = runCatching {
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID).build())
+            .build()
+        val result = CredentialManager.create(context).getCredential(context, request)
+        val credential = GoogleIdTokenCredential.createFrom(result.credential.data)
+        val firebaseCredential = GoogleAuthProvider.getCredential(credential.idToken, null)
+        val firebaseUid = FirebaseAuth.getInstance().signInWithCredential(firebaseCredential).await().user?.uid
+        SignInResult(
+            idToken = credential.idToken,
+            displayName = credential.displayName ?: "",
+            email = credential.id,
+            photoUrl = credential.profilePictureUri?.toString() ?: "",
+            firebaseUid = firebaseUid
+        )
+    }
+
+    suspend fun reauthenticate(context: Context, expectedUid: String) {
+        val user = checkNotNull(FirebaseAuth.getInstance().currentUser?.takeIf { it.uid == expectedUid })
+        val credential = googleCredential(context)
+        user.reauthenticate(GoogleAuthProvider.getCredential(credential.idToken, null)).await()
+        check(FirebaseAuth.getInstance().currentUser?.uid == expectedUid)
+    }
+
+    private suspend fun googleCredential(context: Context): GoogleIdTokenCredential {
         val credentialManager = CredentialManager.create(context)
 
         fun request(authorizedOnly: Boolean): GetCredentialRequest =
@@ -56,21 +80,7 @@ object CredentialManagerHelper {
         } catch (_: NoCredentialException) {
             credentialManager.getCredential(context, request(authorizedOnly = false))
         }
-        val credential = GoogleIdTokenCredential.createFrom(result.credential.data)
-        val idToken = credential.idToken
-
-        val firebaseUid = withContext(Dispatchers.IO) {
-            val firebaseCredential = GoogleAuthProvider.getCredential(idToken, null)
-            FirebaseAuth.getInstance().signInWithCredential(firebaseCredential).await().user?.uid
-        }
-
-        SignInResult(
-            idToken = idToken,
-            displayName = credential.displayName ?: "",
-            email = credential.id,
-            photoUrl = credential.profilePictureUri?.toString() ?: "",
-            firebaseUid = firebaseUid
-        )
+        return GoogleIdTokenCredential.createFrom(result.credential.data)
     }
 
     suspend fun requestDriveAccess(context: Context, accountEmail: String): AuthorizationResult {
@@ -105,7 +115,13 @@ object CredentialManagerHelper {
         }
     }
 
-    fun signOut() {
-        FirebaseAuth.getInstance().signOut()
+    suspend fun clearGoogleSession(context: Context) {
+        try {
+            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: androidx.credentials.exceptions.ClearCredentialException) {
+            // Firebase is already signed out. Some credential providers do not support clearing state.
+        }
     }
 }
