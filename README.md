@@ -200,3 +200,7 @@ Strict Content Security Policy (CSP)
 Android enforces:
 usesCleartextTraffic="false"
 Secure network security configuration
+
+## Contributors
+
+- [OpenAI Codex](https://github.com/codex) assisted with development and testing.
