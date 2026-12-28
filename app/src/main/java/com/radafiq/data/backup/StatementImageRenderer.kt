@@ -23,6 +23,7 @@ import com.radafiq.ui.formatMoney
 import java.io.File
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
+import kotlin.math.ceil
 
 internal data class StatementImageViewport(val width: Int, val height: Int, val density: Float) {
     companion object {
@@ -81,12 +82,20 @@ internal class StatementImageRenderer(
         fun savePage() {
             val page = checkNotNull(bitmap)
             val pageNumber = files.size + 1
-            text(canvas, pageNumber.toString(), edge, height - 22f, width - edge * 2,
+            val footerHeight = 22f
+            val footerTop = minOf(y, height - footerHeight)
+            val imageHeight = ceil((footerTop + footerHeight) * scale).toInt().coerceAtMost(page.height)
+            text(canvas, pageNumber.toString(), edge, footerTop, width - edge * 2,
                 11f, style.mutedText, style.body, alignRight = true)
             val file = File(folder, "${firstFile.nameWithoutExtension}_page-${pageNumber.toString().padStart(3, '0')}.png")
             files.add(file)
-            file.outputStream().use { stream ->
-                check(page.compress(Bitmap.CompressFormat.PNG, 100, stream)) { "Could not save statement image." }
+            val image = if (imageHeight == page.height) page else Bitmap.createBitmap(page, 0, 0, page.width, imageHeight)
+            try {
+                file.outputStream().use { stream ->
+                    check(image.compress(Bitmap.CompressFormat.PNG, 100, stream)) { "Could not save statement image." }
+                }
+            } finally {
+                if (image !== page) image.recycle()
             }
             page.recycle()
             bitmap = null

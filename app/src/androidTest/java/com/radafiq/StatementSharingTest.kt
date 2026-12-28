@@ -141,6 +141,34 @@ class StatementSharingTest {
     }
 
     @Test
+    fun imageHeightGrowsWithTheNumberOfTransactions() = runBlocking {
+        val customer = customer()
+        val viewport = StatementImageViewport(width = 1080, height = 2400, density = 3f)
+        for ((theme, background, foreground) in listOf(
+            Triple("light", Color.WHITE, Color.BLACK),
+            Triple("dark", Color.BLACK, Color.WHITE)
+        )) {
+            val generator = generator(background, foreground)
+            val heights = (0..2).map { count ->
+                val page = generator.generateStatement(
+                    customer.copy(transactions = customer.transactions.take(count)),
+                    format = StatementFormat.PNG,
+                    imageViewport = viewport
+                ).getOrThrow().single()
+                try {
+                    if (count == 1) saveFixture(page, "statement-single-$theme.png")
+                    assertImage(page, background, viewport)
+                } finally {
+                    deleteExport(page)
+                }
+            }
+            assertTrue("One transaction should be taller than an empty statement", heights[1] > heights[0])
+            assertTrue("Two transactions should be taller than one", heights[2] > heights[1])
+            assertTrue("A one-transaction statement should end well before the screen bottom", heights[1] < viewport.height / 2)
+        }
+    }
+
+    @Test
     fun sharedStatementsHideSettlementDestinations() = runBlocking {
         val customer = customer()
         val purchase = customer.transactions.first()
@@ -234,20 +262,24 @@ class StatementSharingTest {
         assertEquals(pages, List(clip.itemCount) { clip.getItemAt(it).uri })
     }
 
-    private fun assertImage(uri: Uri, background: Int) {
+    private fun assertImage(
+        uri: Uri,
+        background: Int,
+        viewport: StatementImageViewport = StatementImageViewport.from(context)
+    ): Int {
         assertEquals("image/png", context.contentResolver.getType(uri))
         val image = requireNotNull(context.contentResolver.openInputStream(uri)).use {
             requireNotNull(BitmapFactory.decodeStream(it))
         }
         try {
-            val viewport = StatementImageViewport.from(context)
             assertEquals(viewport.width, image.width)
-            assertEquals(viewport.height, image.height)
+            assertTrue(image.height in 1..viewport.height)
             assertEquals(background, image.getPixel(15, 15))
             val hasContent = (16 until image.height - 16 step 6).any { y ->
                 (16 until image.width - 16 step 6).any { x -> image.getPixel(x, y) != background }
             }
             assertTrue(hasContent)
+            return image.height
         } finally {
             image.recycle()
         }
