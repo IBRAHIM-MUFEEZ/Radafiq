@@ -82,39 +82,24 @@ class AppSettingsRepository(context: Context) {
         )
     }
 
-    @Suppress("UNCHECKED_CAST")
     fun restoreSettings(data: Map<String, Any?>) {
-        val themeMode = AppThemeMode.fromStorage(data[KEY_THEME_MODE] as? String)
-        val selectedAccountIds = when (val rawIds = data[KEY_SELECTED_ACCOUNT_IDS]) {
-            is List<*> -> rawIds.filterIsInstance<String>().toSet()
-            else -> emptySet()
-        }
-        val knownAccountIds = when (val rawIds = data[KEY_KNOWN_ACCOUNT_IDS]) {
-            is List<*> -> rawIds.filterIsInstance<String>().toSet()
-            else -> emptySet()
-        }
-
-        // Preserve existing local timestamps — they are not part of the backup payload
-        if (selectedAccountIds.isEmpty()) {
-            persist(
-                AppSettingsState(
-                    themeMode = themeMode,
-                    lastDriveBackupTime = _settings.value.lastDriveBackupTime,
-                    lastDriveRestoreTime = _settings.value.lastDriveRestoreTime
-                )
-            )
+        val previous = _settings.value
+        val themeMode = (data[KEY_THEME_MODE] as? String)
+            ?.let { saved -> AppThemeMode.entries.firstOrNull { it.name == saved } }
+            ?: previous.themeMode
+        val selected = (data[KEY_SELECTED_ACCOUNT_IDS] as? List<*>)?.filterIsInstance<String>()?.toSet()
+        val known = (data[KEY_KNOWN_ACCOUNT_IDS] as? List<*>)?.filterIsInstance<String>()?.toSet()
+        val next = if (selected == null) {
+            previous.copy(themeMode = themeMode)
         } else {
-            val merged = IndianAccountCatalog.mergeNewAccountIds(selectedAccountIds, knownAccountIds)
-            persist(
-                AppSettingsState(
-                    themeMode = themeMode,
-                    selectedAccountIds = merged.selectedAccountIds,
-                    knownAccountIds = merged.knownAccountIds,
-                    lastDriveBackupTime = _settings.value.lastDriveBackupTime,
-                    lastDriveRestoreTime = _settings.value.lastDriveRestoreTime
-                )
+            val merged = IndianAccountCatalog.mergeNewAccountIds(selected, known ?: previous.knownAccountIds)
+            previous.copy(
+                themeMode = themeMode,
+                selectedAccountIds = merged.selectedAccountIds,
+                knownAccountIds = merged.knownAccountIds
             )
         }
+        if (next != previous) persist(next)
     }
 
     private fun userSuffix(): String {

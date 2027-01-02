@@ -1,11 +1,12 @@
+import AccountPicker from '../components/AccountPicker';
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowLeft, Plus, Trash2, Check, PiggyBank, ChevronDown, ChevronUp, ChevronRight, Download, History, ArrowRightLeft, Calendar, X } from 'lucide-react';
+import { ArrowLeft, Plus, Trash2, Check, PiggyBank, ChevronDown, ChevronUp, ChevronRight, History, ArrowRightLeft, Calendar, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatMoney, formatDate, todayString, evaluateExpression } from '../utils/format';
-import { CustomerTransaction, CustomerSummary, SettlementHistoryEntry, TransferHistoryEntry, SETTLEMENT_TYPE_LABELS, isVisibleInTransactions, getEffectiveDateStr, isEmi, isSplit, isEmiOverdue, daysUntilDue, AccountKind, AccountOption, SplitEntry, ACCOUNT_KIND_LABELS, getAccountOptions, ALL_ACCOUNTS } from '../types/models';
-import { generateAndDownloadStatement } from '../utils/statementGenerator';
+import { CustomerTransaction, CustomerSummary, SettlementHistoryEntry, TransferHistoryEntry, SETTLEMENT_TYPE_LABELS, isVisibleInTransactions, getEffectiveDateStr, isEmi, isSplit, isEmiOverdue, daysUntilDue, AccountKind, SplitEntry, ACCOUNT_KIND_LABELS, getAccountOptions, ALL_ACCOUNTS } from '../types/models';
+import CustomerActions from '../components/CustomerActions';
 import { getAllSettlementHistory } from '../services/firebaseRepository';
 import AnimatedMoney from '../components/AnimatedMoney';
 import SpotlightCard from '../components/animations/SpotlightCard';
@@ -80,6 +81,7 @@ function TransactionRow({
 
   return (
     <motion.div
+      id={`entry-${txn.id}`}
       className="txn-row"
       style={{ borderLeft: overdue && !txn.isSettled ? '3px solid var(--red)' : undefined }}
       initial={{ opacity: 0, x: -8 }}
@@ -94,7 +96,7 @@ function TransactionRow({
           {overdue && !txn.isSettled && (
             <span style={{
               fontSize: '0.6rem', fontWeight: 700, padding: '1px 5px',
-              borderRadius: 4, background: 'var(--red)', color: '#fff',
+              borderRadius: 4, background: 'var(--red)', color: 'var(--bg)',
               letterSpacing: '0.03em', flexShrink: 0,
             }}>OVERDUE</span>
           )}
@@ -365,7 +367,7 @@ function SplitGroupRow({
             const accentColor = split.accountKind === 'credit_card' ? 'var(--warning)' : split.accountKind === 'person' ? 'var(--primary)' : 'var(--secondary)';
             const kindLabel = split.accountKind === 'credit_card' ? 'Credit Card' : split.accountKind === 'person' ? 'Person' : 'Bank Account';
             return (
-              <div key={split.id} style={{
+              <div key={split.id} id={`entry-${split.id}`} style={{
                 display: 'flex',
                 alignItems: 'flex-start',
                 gap: 10,
@@ -690,17 +692,38 @@ const defaultForm = (): AddTxnForm => ({
 export default function CustomerDetail() {
   const { customerId } = useParams<{ customerId: string }>();
   const navigate = useNavigate();
+  const { customers, user } = useApp();
+  const location = useLocation();
+  const customer = customers.find(c => c.id === customerId);
+  if (!customer) {
+    return (
+      <div className="page-content">
+        <button className="btn btn-ghost" onClick={() => navigate('/customers')}>
+          <ArrowLeft size={18} /> Back
+        </button>
+        <div className="empty-state"><h3>Customer not found</h3></div>
+      </div>
+    );
+  }
+
+  return <CustomerLedger key={user?.uid + customer.id + location.search} customer={customer}/>;
+}
+
+function CustomerLedger({ customer }: { customer: CustomerSummary }) {
+  const navigate = useNavigate();
+  const origin = new URLSearchParams(useLocation().search).get('entry');
+  const original = customer.transactions.find(txn => txn.id === origin);
   const {
-    user, customers, settings, profile,
+    user, customers, settings,
     addTransaction, addEmiTransactions, addSplitTransactions, convertEmiInstallmentToSplit,
     updateTransaction, deleteTransaction, transferTransaction, addPartialPayment,
     toggleTransactionSettled, deleteCustomer, updateCustomerDueAmount,
     dataLoading, loadTransferHistory, transferHistory, transferHistoryLoading,
   } = useApp();
 
-  const customer = customers.find(c => c.id === customerId);
   const [filter, setFilter] = useState<TxnFilter>('ALL');
-  const [showSettled, setShowSettled] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'due' | 'settled' | 'all'>(original?.isSettled ? 'settled' : 'due');
+  const showSettled = statusFilter !== 'due';
   const [endDate, setEndDate] = useState<string | null>(null);
   const endDateInputRef = useRef<HTMLInputElement>(null);
   // Reactive today value — refreshes at midnight so isVisibleInTransactions
@@ -749,7 +772,16 @@ export default function CustomerDetail() {
   const [bulkTransferActive, setBulkTransferActive] = useState(false);
   // Track which split groups are expanded — keyed by groupId so state
   // survives re-renders triggered by settle/partial-pay Firestore updates.
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const [expandedGroups, setExpandedGroups] = useState(() =>
+    new Set(original?.splitGroupId ? [original.splitGroupId] : []));
+  useEffect(() => {
+    if (!origin) return;
+    const node = document.getElementById('entry-' + origin);
+    if (!node) return;
+    node.classList.add('origin');
+    node.scrollIntoView({ block: 'center' });
+    return () => node.classList.remove('origin');
+  }, [origin]);
 
   const toggleGroup = (groupId: string) => {
     setExpandedGroups(prev => {
@@ -784,25 +816,14 @@ export default function CustomerDetail() {
     if (!customer) return [];
     const today = new Date();
     return customer.transactions
-      .filter(t => isVisibleInTransactions(t, today))
+      .filter(t => t.id === origin || isVisibleInTransactions(t, today))
       .filter(t => endDate === null || getEffectiveDateStr(t) <= endDate)
-      .filter(t => showSettled || !t.isSettled)
+      .filter(t => statusFilter === 'all' || t.isSettled === (statusFilter === 'settled'))
       .filter(t => filter === 'ALL' || t.accountKind === filter)
       .sort((a, b) =>
         b.transactionDate.localeCompare(a.transactionDate) || b.amount - a.amount
       );
-  }, [customer, filter, showSettled, endDate, todayKey]);
-
-  const settledHiddenCount = useMemo(() => {
-    if (!customer || showSettled) return 0;
-    const today = new Date();
-    return customer.transactions.filter(t =>
-      isVisibleInTransactions(t, today) &&
-      (endDate === null || t.transactionDate <= endDate) &&
-      t.isSettled &&
-      (filter === 'ALL' || t.accountKind === filter)
-    ).length;
-  }, [customer, filter, showSettled, endDate, todayKey]);
+  }, [customer, filter, statusFilter, endDate, todayKey, origin]);
 
   // Group split transactions together; keep singles as-is.
   // Also compute a running balance per item (descending date order = newest first).
@@ -857,51 +878,10 @@ export default function CustomerDetail() {
     });
   }, [visibleTxns]);
 
-  // Frequency of each account across ALL customers — used to show "Frequently Used" at the top
-  const allAccountFreq = useMemo(() => {
-    const freq = new Map<string, number>();
-    for (const c of customers) {
-      for (const t of c.transactions) {
-        freq.set(t.accountId, (freq.get(t.accountId) || 0) + 1);
-      }
-    }
-    return freq;
-  }, [customers]);
-
-  function groupedSelectOptions(options: AccountOption[], freq: Map<string, number>) {
-    const frequent = options
-      .filter(o => (freq.get(o.id) || 0) > 0)
-      .sort((a, b) => (freq.get(b.id) || 0) - (freq.get(a.id) || 0));
-    const other = options.filter(o => (freq.get(o.id) || 0) === 0);
-    return (
-      <>
-        {frequent.length > 0 && (
-          <optgroup label="Frequently Used">
-            {frequent.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </optgroup>
-        )}
-        <optgroup label={frequent.length > 0 ? 'Other Accounts' : 'All Accounts'}>
-          {other.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-        </optgroup>
-      </>
-    );
-  }
-
   const accountOptions = useMemo(() =>
     getAccountOptions(form.accountKind, settings.selectedAccountIds),
     [form.accountKind, settings.selectedAccountIds]
   );
-
-  if (!customer) {
-    return (
-      <div className="page-content">
-        <button className="btn btn-ghost" onClick={() => navigate('/customers')}>
-          <ArrowLeft size={18} /> Back
-        </button>
-        <div className="empty-state"><h3>Customer not found</h3></div>
-      </div>
-    );
-  }
 
   const handleSaveTxn = async () => {
     setFormError(null);
@@ -1120,7 +1100,7 @@ export default function CustomerDetail() {
       .filter(t =>
         t.accountId === accountId &&
         !t.isSettled &&
-        isVisibleInTransactions(t, today)
+        isVisibleInTransactions(t, today) && (endDate === null || getEffectiveDateStr(t) <= endDate)
       )
       .sort((a, b) => a.transactionDate.localeCompare(b.transactionDate));
 
@@ -1236,36 +1216,11 @@ export default function CustomerDetail() {
           <div className="avatar" style={{ width: 52, height: 52, fontSize: '1.125rem' }}>
             {customer.name.slice(0, 2).toUpperCase()}
           </div>
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <BlurText as="h2" text={customer.name} delay={0.05} duration={0.4} blurAmount={6} />
-            <p className="text-muted text-sm">{customer.transactions.length} transaction(s)</p>
+            <p className="text-muted text-sm">{customer.transactions.length} transaction{customer.transactions.length === 1 ? '' : 's'}</p>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <motion.button
-              className="btn btn-ghost btn-sm"
-              onClick={async () => {
-                const userName = profile?.displayName?.trim() || profile?.email?.trim() || 'Radafiq User';
-                let history: (SettlementHistoryEntry & { transactionName: string })[] | undefined;
-                if (user) {
-                  try {
-                    history = await getAllSettlementHistory(
-                      user.uid,
-                      customer.transactions.map(t => ({ id: t.id, name: t.name }))
-                    );
-                  } catch { /* settlement history is optional */ }
-                }
-                generateAndDownloadStatement(
-                  customer, userName, false,
-                  history,
-                  customer.savingsEntries
-                );
-              }}
-              title="Download Statement PDF"
-              style={{ color: 'var(--primary)' }}
-              whileTap={{ scale: 0.9 }}
-            >
-              <Download size={16} />
-            </motion.button>
             <motion.button
               className="btn btn-ghost btn-sm"
               onClick={() => navigate(`/customers/${customer.id}/savings`)}
@@ -1308,7 +1263,8 @@ export default function CustomerDetail() {
           Manual paid {formatMoney(liveSummary.manualPaidAmount)} • Settled {formatMoney(liveSummary.settledTransactionAmount)} • Partial {formatMoney(liveSummary.partialPaidAmount)}
         </p>
 
-        <div style={{ display: 'flex', gap: 8, marginTop: '1rem' }}>
+        <div className="customer-actions" style={{ marginTop: '1rem' }}>
+          <CustomerActions customer={customer}/>
           <button className="btn btn-sm btn-outline" onClick={() => { setDueAmount(String(liveSummary.manualPaidAmount)); setShowDueEditor(true); }}>
             Adjust Paid
           </button>
@@ -1395,8 +1351,8 @@ export default function CustomerDetail() {
                         style={{
                           borderRadius: 10,
                           fontSize: '0.75rem', padding: '4px 12px',
-                          background: 'transparent',
-                          color: accent,
+                          background: 'var(--text)',
+                          color: 'var(--bg)',
                           border: `1.5px solid color-mix(in srgb, ${accent} 60%, transparent)`,
                           cursor: 'pointer',
                         }}
@@ -1505,16 +1461,12 @@ export default function CustomerDetail() {
             </span>
           )}
         </motion.button>
-        {(settledHiddenCount > 0 || showSettled) && (
-          <motion.button
-            className={`btn btn-sm ${showSettled ? 'btn-primary' : 'btn-outline'}`}
-            onClick={() => setShowSettled(v => !v)}
-            whileTap={{ scale: 0.95 }}
-            style={{ borderRadius: 999 }}
-          >
-            {showSettled ? 'Hide Settled' : `${settledHiddenCount} Settled`}
-          </motion.button>
-        )}
+        <select className="form-select" aria-label="Payment status" style={{ width: 'auto' }}
+          value={statusFilter} onChange={event => setStatusFilter(event.target.value as typeof statusFilter)}>
+          <option value="due">Unsettled</option>
+          <option value="settled">Settled</option>
+          <option value="all">All transactions</option>
+        </select>
         <div style={{ flex: 1 }} />
         {visibleTxns.length > 0 && (
           <motion.button
@@ -1725,8 +1677,8 @@ export default function CustomerDetail() {
                           placeholder="Person name"
                         />
                       ) : (
-                        <select
-                          className="form-select"
+                        <AccountPicker
+                          options={getAccountOptions(split.accountKind, settings.selectedAccountIds)}
                           value={split.accountId}
                           onChange={e => {
                             const opt = getAccountOptions(split.accountKind, settings.selectedAccountIds).find(a => a.id === e.target.value);
@@ -1734,10 +1686,7 @@ export default function CustomerDetail() {
                             s[i] = { ...s[i], accountId: e.target.value, accountName: opt?.name ?? '' };
                             setEmiSplits(s);
                           }}
-                        >
-                          <option value="">Select account</option>
-                          {groupedSelectOptions(getAccountOptions(split.accountKind, settings.selectedAccountIds), allAccountFreq)}
-                        </select>
+                        />
                       )}
                     </div>
                   ))}
@@ -1771,17 +1720,14 @@ export default function CustomerDetail() {
                         ) : (
                           <div className="form-group">
                             <label className="form-label">{form.accountKind === 'credit_card' ? 'Credit Card' : 'Bank Account'}</label>
-                            <select
-                              className="form-select"
+                            <AccountPicker
+                              options={accountOptions}
                               value={form.accountId}
                               onChange={e => {
                                 const opt = accountOptions.find(a => a.id === e.target.value);
                                 setForm(f => ({ ...f, accountId: e.target.value, accountName: opt?.name ?? '' }));
                               }}
-                            >
-                              <option value="">Select account</option>
-                              {groupedSelectOptions(accountOptions, allAccountFreq)}
-                            </select>
+                            />
                           </div>
                         )}
 
@@ -1854,8 +1800,8 @@ export default function CustomerDetail() {
                                 placeholder="Person name"
                               />
                             ) : (
-                              <select
-                                className="form-select"
+                              <AccountPicker
+                                options={getAccountOptions(split.accountKind, settings.selectedAccountIds)}
                                 value={split.accountId}
                                 onChange={e => {
                                   const opt = getAccountOptions(split.accountKind, settings.selectedAccountIds).find(a => a.id === e.target.value);
@@ -1863,10 +1809,7 @@ export default function CustomerDetail() {
                                   splits[i] = { ...splits[i], accountId: e.target.value, accountName: opt?.name ?? '' };
                                   setForm(f => ({ ...f, splits }));
                                 }}
-                              >
-                                <option value="">Select account</option>
-                                {groupedSelectOptions(getAccountOptions(split.accountKind, settings.selectedAccountIds), allAccountFreq)}
-                              </select>
+                              />
                             )}
                           </div>
                         ))}
@@ -2007,7 +1950,7 @@ export default function CustomerDetail() {
             // Deduplicate — siblings in the same split/EMI group count as one logical transfer
             const seen = new Set<string>();
             const deduped = txns.filter(t => {
-              const key = t.splitGroupId || t.emiGroupId || t.id;
+              const key = t.emiGroupId || t.splitGroupId || t.id;
               if (seen.has(key)) return false;
               seen.add(key);
               return true;

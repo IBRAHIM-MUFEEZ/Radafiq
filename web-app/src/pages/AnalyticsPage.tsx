@@ -160,7 +160,7 @@ export default function AnalyticsPage() {
             {/* Bar chart */}
             {filteredCards.length > 0 && (() => {
               const maxVal = Math.max(...filteredCards.map(c => cardMetricValue(c, accountMetric)), 1);
-              const CHART_COLORS = ['#667EEA', '#A78BFA', '#2DD4A0', '#F59E5A', '#F472B6', '#4ADE80', '#5B7FFF', '#F5576C'];
+
               const metricLabel = METRICS.find(m => m.value === accountMetric)?.label ?? '';
               return (
                 <div style={{ marginBottom: '1rem', padding: '0.75rem 0' }}>
@@ -179,7 +179,7 @@ export default function AnalyticsPage() {
                               style={{
                                 height: '100%',
                                 borderRadius: 6,
-                                background: `linear-gradient(90deg, ${CHART_COLORS[i % CHART_COLORS.length]}, color-mix(in srgb, ${CHART_COLORS[i % CHART_COLORS.length]} 60%, transparent))`,
+                                background: 'var(--text)',
                               }}
                               initial={{ width: 0 }}
                               animate={{ width: `${Math.max(pct, 2)}%` }}

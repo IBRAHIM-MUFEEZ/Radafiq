@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.Bundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -11,13 +12,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +37,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +56,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.navArgument
 import androidx.navigation.compose.rememberNavController
 import com.radafiq.data.auth.CredentialManagerHelper
 import com.radafiq.data.auth.LocalIdentityRepository
@@ -66,6 +67,8 @@ import com.radafiq.data.models.CardSummary
 import com.radafiq.data.models.hasLedgerActivity
 import com.radafiq.data.profile.UserProfileRepository
 import com.radafiq.data.security.AppSecurityRepository
+import com.radafiq.data.security.RecoveryKeyVault
+import com.radafiq.data.security.SecurityFlowException
 import com.radafiq.data.settings.AppSettingsRepository
 import com.radafiq.security.BiometricAuthManager
 import com.radafiq.ui.AccountDetailScreen
@@ -78,16 +81,24 @@ import com.radafiq.ui.CustomerDetailScreen
 import com.radafiq.ui.CustomerSavingsScreen
 import com.radafiq.ui.RadafiqBackground
 import com.radafiq.ui.RadafiqTheme
+import com.radafiq.ui.applyRadafiqAppearance
 import com.radafiq.ui.DashboardScreen
 import com.radafiq.ui.ProfileSetupScreen
 import com.radafiq.ui.SecuritySetupScreen
 import com.radafiq.ui.SettingsScreen
+import com.radafiq.ui.ActivityLogScreen
 import com.radafiq.ui.ShimmerLoadingScreen
+import com.radafiq.ui.RecoveryKeyDialog
+import com.radafiq.ui.RestoreSecurityScreen
+import com.radafiq.ui.SecurityUnavailableScreen
+import com.radafiq.ui.VerifyRecoveryKeyAccessDialog
 import com.radafiq.viewmodel.MainViewModel
 import com.radafiq.data.ConnectivityMonitor
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.Source
+import com.radafiq.reminders.DueReminderScheduler
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import java.time.LocalDateTime
@@ -95,18 +106,18 @@ import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 class MainActivity : FragmentActivity() {
     private enum class DriveAction(val label: String, val progress: String) {
-        BACKUP("backup", "Uploading to Google Drive…"),
+        BACKUP("backup", "Preparing Drive backup…"),
         RESTORE("restore", "Downloading from Google Drive…")
     }
 
     private var externalDocumentFlowInProgress = false
+    private val settingsRepository by lazy { AppSettingsRepository(applicationContext) }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -115,8 +126,11 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        }
         enableEdgeToEdge()
-        requestNotificationPermissionIfNeeded()
+        window.applyRadafiqAppearance(settingsRepository.settings.value.themeMode)
 
         setContent {
             AppRoot()
@@ -125,22 +139,57 @@ class MainActivity : FragmentActivity() {
 
     @Composable
     private fun AppRoot() {
-        val settingsRepository = remember { AppSettingsRepository(applicationContext) }
-        val securityRepository = remember { AppSecurityRepository(applicationContext) }
+        val auth = remember { FirebaseAuth.getInstance() }
+        val initialUid = remember { auth.currentUser?.uid }
+        var authUid by remember { mutableStateOf(initialUid) }
+        var signInSequence by remember { mutableStateOf(0) }
+        var profileGoogleSignInInProgress by remember { mutableStateOf(false) }
+        DisposableEffect(auth) {
+            val listener = FirebaseAuth.AuthStateListener {
+                // The explicit sign-in handler publishes the account with its fresh-sign-in gate.
+                if (!profileGoogleSignInInProgress) authUid = it.currentUser?.uid
+            }
+            auth.addAuthStateListener(listener)
+            onDispose { auth.removeAuthStateListener(listener) }
+        }
+        val mainViewModel: MainViewModel = viewModel()
+        val securityRepository = remember(authUid, signInSequence, mainViewModel) {
+            AppSecurityRepository(applicationContext, authUid, onBackupUpdated = mainViewModel::queueDriveSecurityBackup)
+        }
+        val recoveryKeyVault = remember(authUid) { authUid?.let(::RecoveryKeyVault) }
+        var securityReady by remember(securityRepository) { mutableStateOf(false) }
+        var securityUnavailable by remember(securityRepository) { mutableStateOf(false) }
+        var retrySecurity by remember(securityRepository) { mutableStateOf(0) }
+        var migratingPreviousPin by remember(securityRepository) { mutableStateOf(false) }
+        LaunchedEffect(securityRepository, retrySecurity) {
+            if (authUid != null) {
+                securityReady = false
+                securityUnavailable = false
+                try {
+                    withTimeout(20_000L) { securityRepository.prepare(freshSignIn = signInSequence > 0) }
+                    securityReady = true
+                    securityRepository.observeSecurityChanges()
+                } catch (_: TimeoutCancellationException) {
+                    securityUnavailable = true
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    securityUnavailable = true
+                }
+            }
+        }
         val profileRepository = remember { UserProfileRepository() }
         val fileBackupRepository = remember { FileBackupRepository(applicationContext) }
-        val mainViewModel: MainViewModel = viewModel()
         val biometricAuthManager = remember { BiometricAuthManager() }
-        val navController = rememberNavController()
+        val navController = key(authUid, signInSequence) { rememberNavController() }
         val activityContext = LocalContext.current
 
-        // Wire auto-backup — runs 10s after any data change if user is signed in to Google
+        // Back up changed ledger data after Firestore confirms it.
         LaunchedEffect(mainViewModel) {
             mainViewModel.initAutoBackup(
                 context = applicationContext,
                 profileRepo = profileRepository,
-                settingsRepo = settingsRepository,
-                securityRepo = securityRepository
+                settingsRepo = settingsRepository
             )
         }
         val coroutineScope = rememberCoroutineScope()
@@ -149,6 +198,18 @@ class MainActivity : FragmentActivity() {
         val securityState by securityRepository.state.collectAsState()
         val profileState by profileRepository.state.collectAsState()
         val cards by mainViewModel.cards.collectAsState()
+        val reminderScheduler = remember { DueReminderScheduler(applicationContext) }
+        var reminderPermissionRequested by rememberSaveable { mutableStateOf(false) }
+        val reminderOwner = FirebaseAuth.getInstance().currentUser?.uid
+        val dueReminders = cards.filter { it.remindersEnabled && it.dueDate.isNotBlank() }
+        LaunchedEffect(reminderOwner, dueReminders) {
+            if (reminderOwner == null || dueReminders.isEmpty()) return@LaunchedEffect
+            if (!reminderPermissionRequested) {
+                reminderPermissionRequested = true
+                requestNotificationPermissionIfNeeded()
+            }
+            dueReminders.forEach { reminderScheduler.schedule(reminderOwner, it.id, it.dueDate) }
+        }
 
         // Connectivity monitor for offline banner
         val connectivityMonitor = remember { ConnectivityMonitor(applicationContext) }
@@ -156,23 +217,26 @@ class MainActivity : FragmentActivity() {
 
         var backupStatusMessage by rememberSaveable { mutableStateOf("") }
         var backupOperationInProgress by rememberSaveable { mutableStateOf(false) }
-        var lockErrorMessage by rememberSaveable { mutableStateOf("") }
-        // Tracks whether the user has unlocked in this session — survives activity
-        // recreation (e.g. during long-screenshot save) so the lock screen isn't
-        // shown again until the app is intentionally background-locked.
-        var sessionUnlocked by rememberSaveable { mutableStateOf(false) }
-        var pendingExplicitLock by rememberSaveable { mutableStateOf(false) }
-        LaunchedEffect(securityState.isUnlocked) {
-            if (securityState.isUnlocked) {
-                sessionUnlocked = true
-                pendingExplicitLock = false
+        var signOutInProgress by remember { mutableStateOf(false) }
+        val onLock: () -> Unit = { securityRepository.lock() }
+        val onLogout: () -> Unit = {
+            if (!signOutInProgress) {
+                signOutInProgress = true
+                securityRepository.lock(requirePin = true)
+                coroutineScope.launch {
+                    try {
+                        auth.currentUser?.uid?.let(reminderScheduler::cancelForUser)
+                        profileRepository.signOut()
+                        LocalIdentityRepository.resetIdentity(applicationContext)
+                        settingsRepository.reloadForCurrentUser()
+                        mainViewModel.reinitialize()
+                        profileRepository.observeCurrentUserProfile()
+                        CredentialManagerHelper.clearGoogleSession(activityContext)
+                    } finally {
+                        signOutInProgress = false
+                    }
+                }
             }
-        }
-
-        val onLock: () -> Unit = {
-            securityRepository.lock()
-            sessionUnlocked = false
-            pendingExplicitLock = true
         }
 
         // Google Drive backup state
@@ -183,68 +247,61 @@ class MainActivity : FragmentActivity() {
         val driveOperationInProgress = driveWorkInProgress || pendingDriveAction != null
         val driveBackupRepository = remember { DriveBackupRepository() }
 
-        // Google Sign-In for profile setup
-        var profileGoogleSignInInProgress by remember { mutableStateOf(false) }
-        var pendingProfileCallback by remember { mutableStateOf<((String, String, String, String) -> Unit)?>(null) }
-        // Shows a "Restoring from Drive..." overlay after sign-in
-        var loginRestoreInProgress by remember { mutableStateOf(false) }
-        // Error message shown on the profile setup screen (e.g. sign-in failed)
-        var profileSignInErrorMessage by remember { mutableStateOf("") }
-        suspend fun signInWithGoogle(onSuccess: suspend (CredentialManagerHelper.SignInResult) -> Unit) {
+        var profileSaveInProgress by remember { mutableStateOf(false) }
+        var profileStatusError by rememberSaveable { mutableStateOf("") }
+
+        suspend fun signInWithGoogle() {
+            if (profileGoogleSignInInProgress || profileSaveInProgress) return
             profileGoogleSignInInProgress = true
-            profileSignInErrorMessage = ""
-            val result = CredentialManagerHelper.signIn(activityContext)
-            result.onSuccess { signInResult ->
-                val email = signInResult.email
-                if (email.isBlank()) {
-                    android.util.Log.w("MainActivity", "Credential Manager returned blank email")
-                    profileGoogleSignInInProgress = false
-                    profileSignInErrorMessage = "Sign-in returned no email address. Please try again."
-                    return@onSuccess
+            profileStatusError = ""
+            try {
+                val signInResult = CredentialManagerHelper.signIn(activityContext).getOrThrow()
+                val uid = checkNotNull(signInResult.firebaseUid?.takeIf { it.isNotBlank() }) {
+                    "Google sign-in could not connect to Firebase."
                 }
-                profileSignInErrorMessage = ""
-                loginRestoreInProgress = true
-                profileGoogleSignInInProgress = false
-
-                val firebaseUid = signInResult.firebaseUid
-                if (!firebaseUid.isNullOrBlank()) {
-                    LocalIdentityRepository.setIdentityFromFirebaseUid(firebaseUid, applicationContext)
-                } else {
-                    profileSignInErrorMessage =
-                        "Google sign-in could not connect to Firebase. Please install a build signed with a registered SHA-1 certificate."
-                    pendingProfileCallback = null
-                    loginRestoreInProgress = false
-                    return@onSuccess
-                }
-
-                settingsRepository.reloadForCurrentUser()
+                securityRepository.lock(requirePin = true)
+                authUid = uid
+                signInSequence++
                 mainViewModel.reinitialize()
                 profileRepository.observeCurrentUserProfile()
-
-                try {
-                    onSuccess(signInResult)
-                } finally {
-                    loginRestoreInProgress = false
-                }
-            }.onFailure { e ->
+                withContext(Dispatchers.IO) { settingsRepository.reloadForCurrentUser() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: androidx.credentials.exceptions.GetCredentialCancellationException) {
+                // The account picker was dismissed.
+            } catch (_: Exception) {
+                profileStatusError = "Google sign-in failed. Check your connection and try again."
+            } finally {
+                authUid = auth.currentUser?.uid
                 profileGoogleSignInInProgress = false
-                loginRestoreInProgress = false
-                pendingProfileCallback = null
-                val message = e.localizedMessage.orEmpty()
-                profileSignInErrorMessage = when {
-                    message.contains("CANCELLED", ignoreCase = true) ||
-                    message.contains("CANCELED", ignoreCase = true) -> ""
-                    message.contains("INTERRUPTED", ignoreCase = true) -> ""
-                    message.contains("NETWORK", ignoreCase = true) ||
-                    message.contains("TIMEOUT", ignoreCase = true) ||
-                    message.contains("TIME_OUT", ignoreCase = true) ->
-                        "Network error. Check your internet connection and try again."
-                    else -> "Sign-in failed: ${message.ifBlank { "unknown error" }}"
+            }
+        }
+
+        fun saveProfile(
+            displayName: String,
+            businessName: String,
+            email: String,
+            photoUrl: String,
+            onSaved: () -> Unit = {}
+        ) {
+            if (profileSaveInProgress || profileGoogleSignInInProgress) return
+            profileSaveInProgress = true
+            profileStatusError = ""
+            coroutineScope.launch {
+                try {
+                    profileRepository.saveProfile(displayName, businessName, email, photoUrl)
+                    onSaved()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("MainActivity", "Profile save failed", e)
+                    profileStatusError = "Could not save your profile. Check your connection and try again."
+                } finally {
+                    profileSaveInProgress = false
                 }
             }
         }
 
-        val biometricAvailable = remember { biometricAuthManager.canAuthenticate(this@MainActivity) }
         val lockedAccountIds = remember(cards) {
             cards.filter(CardSummary::hasLedgerActivity).mapTo(linkedSetOf()) { it.id }
         }
@@ -260,21 +317,17 @@ class MainActivity : FragmentActivity() {
             return "radafiq_backup_$timestamp.json"
         }
 
-        suspend fun restoreBackupJson(
-            backupJson: String,
-            keepUnlocked: Boolean
-        ) {
+        suspend fun restoreBackupJson(backupJson: String) {
+            val userId = LocalIdentityRepository.userId()
             val payload = withContext(Dispatchers.IO) { BackupJsonSerializer.fromJson(backupJson) }
-            val profileMap = payload.profile.filterValues { it != null }.mapValues { it.value as Any }
-            // Use suspend restoreBackup so all Firestore writes complete before returning
+            check(LocalIdentityRepository.userId() == userId) { "The signed-in account changed." }
             mainViewModel.restoreBackup(payload)
-            profileRepository.restoreProfileMapAsync(profileMap)
+            check(LocalIdentityRepository.userId() == userId) { "The signed-in account changed." }
             settingsRepository.restoreSettings(extractNestedMap(payload.settings["app"]))
-            securityRepository.restoreSettings(extractNestedMap(payload.settings["security"]))
-            if (keepUnlocked) securityRepository.unlock()
         }
 
         fun exportBackupToFile(uri: Uri) {
+            val userId = FirebaseAuth.getInstance().currentUser?.uid ?: return
             coroutineScope.launch {
                 backupOperationInProgress = true
                 backupStatusMessage = "Exporting backup..."
@@ -282,13 +335,15 @@ class MainActivity : FragmentActivity() {
                     backupStatusMessage = runCatching {
                         withContext(Dispatchers.IO) {
                             val backupPayload = mainViewModel.exportBackup(
-                                profile = profileRepository.exportProfileMap(),
+                                profile = profileRepository.exportProfileMap(Source.SERVER),
                                 settings = mapOf(
-                                    "app" to settingsRepository.exportSettings(),
-                                    "security" to securityRepository.exportSettings()
+                                    "app" to settingsRepository.exportSettings()
                                 )
                             )
                             val backupJson = BackupJsonSerializer.toJson(backupPayload)
+                            check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                                "The signed-in account changed."
+                            }
                             fileBackupRepository.writeBackup(uri, backupJson).getOrThrow()
                         }
                         "Backup exported to file."
@@ -302,17 +357,17 @@ class MainActivity : FragmentActivity() {
         }
 
         fun importBackupFromFile(uri: Uri) {
+            val userId = FirebaseAuth.getInstance().currentUser?.uid ?: return
             coroutineScope.launch {
-                val keepUnlocked = securityState.isUnlocked
                 backupOperationInProgress = true
                 backupStatusMessage = "Importing backup..."
                 try {
                     backupStatusMessage = runCatching {
                         val backupJson = fileBackupRepository.readBackup(uri).getOrThrow()
-                        restoreBackupJson(
-                            backupJson = backupJson,
-                            keepUnlocked = keepUnlocked
-                        )
+                        check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
+                            "The signed-in account changed."
+                        }
+                        restoreBackupJson(backupJson)
                         "Backup restored from file."
                     }.getOrElse { throwable ->
                         "Backup import failed: ${throwable.localizedMessage ?: "unknown error"}"
@@ -334,20 +389,25 @@ class MainActivity : FragmentActivity() {
                 when (action) {
                     DriveAction.BACKUP -> {
                         withTimeout(60_000L) {
-                            withContext(Dispatchers.IO) {
-                                val payload = mainViewModel.exportBackup(
-                                    profile = profileRepository.exportProfileMap(),
-                                    settings = mapOf(
-                                        "app" to settingsRepository.exportSettings(),
-                                        "security" to securityRepository.exportSettings()
+                            val json = withContext(Dispatchers.IO) {
+                                mainViewModel.encodeDriveBackup(userId) {
+                                    mainViewModel.exportBackup(
+                                        profile = profileRepository.exportProfileMap(Source.SERVER),
+                                        settings = mapOf("app" to settingsRepository.exportSettings()),
+                                        source = Source.SERVER
                                     )
-                                )
+                                }
+                            }
+                            driveStatusMessage = "Uploading to Google Drive…"
+                            mainViewModel.updateDriveOperationMessage(driveStatusMessage)
+                            withContext(Dispatchers.IO) {
                                 check(FirebaseAuth.getInstance().currentUser?.uid == userId) {
                                     "The signed-in account changed."
                                 }
-                                driveBackupRepository.uploadBackup(token, BackupJsonSerializer.toJson(payload)).getOrThrow()
+                                driveBackupRepository.uploadBackup(token, json).getOrThrow()
                             }
                         }
+                        check(auth.currentUser?.uid == userId) { "The signed-in account changed." }
                         mainViewModel.recordDriveBackupCompleted()
                         driveStatusMessage = "Backup uploaded to Google Drive."
                     }
@@ -362,8 +422,7 @@ class MainActivity : FragmentActivity() {
                         }
                         driveStatusMessage = "Applying restored data…"
                         mainViewModel.updateDriveOperationMessage(driveStatusMessage)
-                        mainViewModel.suppressNextBackups(3)
-                        restoreBackupJson(json, securityRepository.state.value.isUnlocked)
+                        restoreBackupJson(json)
                         mainViewModel.recordDriveRestoreCompleted()
                         driveStatusMessage = "Backup restored from Google Drive."
                     }
@@ -420,6 +479,10 @@ class MainActivity : FragmentActivity() {
 
         fun launchDriveAction(action: DriveAction) {
             if (driveWorkInProgress || pendingDriveAction != null) return
+            if (!isOnline) {
+                driveStatusMessage = "Connect to the internet to use Google Drive."
+                return
+            }
             val user = FirebaseAuth.getInstance().currentUser
             val email = user?.email
             if (user == null || email.isNullOrBlank()) {
@@ -448,35 +511,6 @@ class MainActivity : FragmentActivity() {
                     }
                     token != null -> performDriveAction(action, user.uid, token)
                     else -> driveStatusMessage = "Drive permission was declined. Try again to grant access."
-                }
-            }
-        }
-
-        suspend fun restorePreviouslyAuthorizedDriveBackup(accountEmail: String) {
-            try {
-                mainViewModel.withDriveOperation("Checking Google Drive backup…") {
-                    withTimeout(60_000L) {
-                        val token = CredentialManagerHelper.fetchDriveToken(applicationContext, accountEmail)
-                            ?: return@withTimeout
-                        val json = withContext(Dispatchers.IO) {
-                            driveBackupRepository.downloadLatestBackup(token).getOrThrow()
-                        }
-                        mainViewModel.restoreFromJson(
-                            json = json,
-                            profileRepo = profileRepository,
-                            settingsRepo = settingsRepository,
-                            securityRepo = securityRepository
-                        )
-                    }
-                }
-            } catch (_: TimeoutCancellationException) {
-                profileSignInErrorMessage = "Signed in. Drive restore timed out and can be retried in Settings."
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val message = e.localizedMessage.orEmpty()
-                if (!message.contains("No Google Drive backup", ignoreCase = true)) {
-                    profileSignInErrorMessage = "Signed in. Drive restore failed and can be retried in Settings."
                 }
             }
         }
@@ -515,6 +549,7 @@ class MainActivity : FragmentActivity() {
         }
 
         DisposableEffect(
+            securityRepository,
             securityState.lockEnabled,
             securityState.hasPasscode
         ) {
@@ -524,13 +559,13 @@ class MainActivity : FragmentActivity() {
                 when (event) {
                     Lifecycle.Event.ON_STOP -> {
                         // Record when app went to background
-                        stopTimestamp = System.currentTimeMillis()
+                        stopTimestamp = SystemClock.elapsedRealtime()
                     }
                     Lifecycle.Event.ON_START -> {
                         // App came back â€” lock if it was backgrounded for more than 1.5 minutes.
                         // This covers: device lock/sleep, home button, recent apps, app killed.
                         // It does NOT fire on in-app navigation (tab switches, screen changes).
-                        val elapsed = System.currentTimeMillis() - stopTimestamp
+                        val elapsed = SystemClock.elapsedRealtime() - stopTimestamp
                         if (
                             stopTimestamp > 0 &&
                             elapsed > 90_000L && // 1.5 minutes inactivity threshold
@@ -539,7 +574,6 @@ class MainActivity : FragmentActivity() {
                             !externalDocumentFlowInProgress
                         ) {
                             securityRepository.lock()
-                            sessionUnlocked = false
                         }
                         stopTimestamp = 0L
                     }
@@ -554,18 +588,31 @@ class MainActivity : FragmentActivity() {
         }
 
         val profile = profileState.profile
-        val needsProfileSetup = profileState.isLoading.not() && profile?.isProfileComplete != true
-        val needsSecuritySetup = profileState.isLoading.not() &&
-            !loginRestoreInProgress &&
-            profile?.isProfileComplete == true &&
-            !securityState.hasPasscode
-        val requiresUnlock = profileState.isLoading.not() &&
-            profile?.isProfileComplete == true &&
-            securityState.hasPasscode &&
-            (pendingExplicitLock || (securityState.lockEnabled && (!sessionUnlocked || !securityState.isUnlocked)))
+        val googleUser = FirebaseAuth.getInstance().currentUser
+            ?.takeIf { user -> user.providerData.any { it.providerId == "google.com" } }
+        val editableProfile = profile?.let { current ->
+            if (current.isProfileComplete || googleUser?.uid != current.uid) current
+            else current.copy(
+                displayName = current.displayName.ifBlank { googleUser.displayName.orEmpty() },
+                email = current.email.ifBlank { googleUser.email.orEmpty() },
+                photoUrl = current.photoUrl.ifBlank { googleUser.photoUrl?.toString().orEmpty() }
+            )
+        }
+        val needsProfileSetup = authUid == null || profile?.uid != authUid || profile?.isProfileComplete != true
+        val needsSecuritySetup = !securityState.hasPasscode || securityState.needsRecoverySetup
+        val requiresUnlock = securityState.hasPasscode && !securityState.isUnlocked
+        val canOpenHome = !signOutInProgress && !profileGoogleSignInInProgress && !profileState.isLoading &&
+            !needsProfileSetup && securityReady && !securityUnavailable && !needsSecuritySetup && !requiresUnlock &&
+            !securityState.needsRecoveryKey && securityState.pendingRecoveryKey == null
+        LaunchedEffect(canOpenHome, securityRepository) {
+            if (canOpenHome) mainViewModel.openLedger()
+        }
 
         // Snackbar state for showing transient messages
         val snackbarHostState = remember { SnackbarHostState() }
+        LaunchedEffect(mainViewModel) {
+            mainViewModel.ledgerErrors.collect { snackbarHostState.showSnackbar(it) }
+        }
 
         // Function to show snackbar messages
         val showSnackbar = { message: String ->
@@ -622,7 +669,7 @@ class MainActivity : FragmentActivity() {
         }
 
         RadafiqTheme(themeMode = settingsState.themeMode) {
-            if (!profileState.isLoading && !needsProfileSetup && !needsSecuritySetup && !requiresUnlock) {
+            if (canOpenHome) {
                 importConfirmation.Dialog()
             }
             Scaffold(
@@ -649,43 +696,23 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                var loadingStartTime by remember { mutableStateOf(0L) }
-                var animationReady by remember { mutableStateOf(true) }
-
-                LaunchedEffect(profileState.isLoading) {
-                    if (profileState.isLoading) {
-                        loadingStartTime = System.nanoTime()
-                        animationReady = false
-                    }
-                }
-
-                LaunchedEffect(profileState.isLoading) {
-                    if (!profileState.isLoading && loadingStartTime > 0L) {
-                        val elapsedNs = System.nanoTime() - loadingStartTime
-                        val animationDurationNs = 600_000_000L // 600ms minimum — just enough to feel intentional
-                        if (elapsedNs < animationDurationNs) {
-                            delay((animationDurationNs - elapsedNs) / 1_000_000)
-                        }
-                        animationReady = true
-                    }
-                }
-
                 val screenKey = when {
-                    profileState.isLoading || !animationReady -> "loading"
-                    needsProfileSetup -> "profileSetup"
-                    needsSecuritySetup -> "securitySetup"
+                    signOutInProgress || profileGoogleSignInInProgress -> "loading"
+                    authUid == null -> "profileSetup"
+                    securityUnavailable || securityState.needsCloudRetry -> "securityUnavailable"
+                    !securityReady || securityState.verifyingCloudChange -> "loading"
+                    securityState.needsRecoveryKey -> "restoreSecurity"
                     requiresUnlock -> "lock"
+                    securityState.pendingRecoveryKey != null -> "saveRecoveryKey"
+                    profileState.isLoading -> "loading"
+                    needsProfileSetup -> "profileSetup"
+                    securityState.hasLegacyPin && migratingPreviousPin -> "migratePreviousPin"
+                    needsSecuritySetup -> "securitySetup"
                     else -> "main"
                 }
 
-                AnimatedContent(
-                    targetState = screenKey,
-                    transitionSpec = {
-                        fadeIn(tween(300)) togetherWith fadeOut(tween(200))
-                    },
-                    label = "rootTransition"
-                ) { currentScreen ->
-                    when (currentScreen) {
+                key(screenKey) {
+                    when (screenKey) {
                         "loading" -> {
                             RadafiqBackground {
                                 Box(
@@ -702,120 +729,124 @@ class MainActivity : FragmentActivity() {
 
                 "profileSetup" -> {
                     ProfileSetupScreen(
-                        profile = profile,
+                        profile = editableProfile,
                         onSave = { displayName, businessName, email, photoUrl ->
-                            coroutineScope.launch {
-                                try {
-                                    profileRepository.saveProfile(displayName, businessName, email, photoUrl)
-                                } catch (e: Exception) {
-                                    android.util.Log.e("SignIn", "Profile save failed", e)
-                                }
-                            }
+                            saveProfile(displayName, businessName, email, photoUrl)
                         },
-                            onSignInWithGoogle = {
-                            coroutineScope.launch {
-                                pendingProfileCallback = { name, _, email, photo ->
-                                    coroutineScope.launch {
-                                        try {
-                                            profileRepository.saveProfile(name, profile?.businessName.orEmpty(), email, photo)
-                                        } catch (e: Exception) {
-                                            android.util.Log.e("SignIn", "Profile save after sign-in failed", e)
-                                        }
-                                    }
-                                }
-                                signInWithGoogle { signInResult ->
-                                    restorePreviouslyAuthorizedDriveBackup(signInResult.email)
-                                }
-                            }
-                        },
-                        googleSignInInProgress = profileGoogleSignInInProgress || loginRestoreInProgress,
-                        loginRestoreInProgress = loginRestoreInProgress,
-                        signInErrorMessage = profileSignInErrorMessage
+                        onSignInWithGoogle = { coroutineScope.launch { signInWithGoogle() } },
+                        googleAccountEmail = googleUser?.email,
+                        canSaveProfile = FirebaseAuth.getInstance().currentUser != null,
+                        googleSignInInProgress = profileGoogleSignInInProgress,
+                        statusErrorMessage = profileStatusError,
+                        profileSaveInProgress = profileSaveInProgress
                     )
                 }
 
-                "securitySetup" -> {
-                    SecuritySetupScreen(
-                        biometricAvailable = biometricAvailable,
-                        initialRecoveryQuestion = profile?.email?.takeIf { it.isNotBlank() }?.let {
-                            "What is your email ID?"
-                        }.orEmpty(),
-                        onSave = { passcode, recoveryQuestion, recoveryAnswer, enableBiometric ->
-                            securityRepository.setPasscode(
-                                passcode = passcode,
-                                recoveryQuestion = recoveryQuestion,
-                                recoveryAnswer = recoveryAnswer
-                            )
-                            securityRepository.setBiometricEnabled(enableBiometric)
-                            securityRepository.unlock()
+                "securityUnavailable" -> SecurityUnavailableScreen(
+                    onRetry = { retrySecurity++ }, onLogout = onLogout
+                )
+
+                "restoreSecurity" -> RestoreSecurityScreen(
+                    onRestore = securityRepository::restoreSecurityBackup,
+                    onChooseSavedKey = { checkNotNull(recoveryKeyVault).restore(this@MainActivity) },
+                    onRestoreDriveCopy = { key ->
+                        val user = checkNotNull(auth.currentUser?.takeIf { it.uid == authUid })
+                        val token = CredentialManagerHelper.fetchDriveToken(activityContext, user.email)
+                            ?: throw SecurityFlowException("Drive access is unavailable. You can still restore from the cloud backup.")
+                        val copy = withContext(Dispatchers.IO) {
+                            val json = driveBackupRepository.downloadLatestBackup(token).getOrThrow()
+                            BackupJsonSerializer.readDriveSecurity(json)
+                        } ?: throw SecurityFlowException("No app-lock copy was found in this Drive backup. Use the cloud backup.")
+                        securityRepository.restoreDriveSecurityBackup(key, copy)
+                    },
+                    onLogout = onLogout
+                )
+
+                "saveRecoveryKey" -> {
+                    RadafiqBackground { Box(Modifier.fillMaxSize()) }
+                    securityState.pendingRecoveryKey?.let { recoveryKey ->
+                        RecoveryKeyDialog(recoveryKey, securityRepository::acknowledgeRecoveryKey, initial = true) {
+                            checkNotNull(recoveryKeyVault).save(this@MainActivity, it)
                         }
-                    )
+                    }
                 }
+
+                "securitySetup" -> SecuritySetupScreen(
+                    onLogout = onLogout,
+                    onUsePreviousPin = if (securityState.hasLegacyPin) {{ migratingPreviousPin = true }} else null,
+                    onSave = securityRepository::setPasscode
+                )
+
+                "migratePreviousPin" -> AppLockScreen(
+                    biometricAvailable = false,
+                    biometricEnabled = false,
+                    recoveryQuestion = securityState.legacyRecoveryQuestion.orEmpty(),
+                    errorMessage = "",
+                    onUnlockWithPasscode = securityRepository::migrateLegacyPin,
+                    onUnlockWithBiometric = null,
+                    onLogout = onLogout,
+                    onCancelMigration = { migratingPreviousPin = false },
+                    onResetWithRecovery = if (securityState.legacyRecoveryQuestion != null) {
+                        { answer, newPasscode ->
+                            securityRepository.migrateLegacyRecovery(answer, newPasscode) {
+                                CredentialManagerHelper.reauthenticate(activityContext, checkNotNull(authUid))
+                            }
+                        }
+                    } else null
+                )
 
                 "lock" -> {
+                    val lockOwner = authUid
+                    var lockErrorMessage by remember(securityRepository) { mutableStateOf("") }
+                    val biometricAvailable = remember(securityRepository) {
+                        biometricAuthManager.canAuthenticate(this@MainActivity, allowDeviceCredential = false)
+                    }
+                    var lockPrompt by remember(securityRepository) { mutableStateOf<BiometricPrompt?>(null) }
+                    DisposableEffect(securityRepository) {
+                        onDispose {
+                            val prompt = lockPrompt
+                            lockPrompt = null
+                            prompt?.cancelAuthentication()
+                        }
+                    }
                     AppLockScreen(
                         biometricAvailable = biometricAvailable,
-                        biometricEnabled = securityState.biometricEnabled && biometricAvailable,
+                        biometricEnabled = securityState.biometricEnabled,
                         recoveryQuestion = securityState.recoveryQuestion,
                         errorMessage = lockErrorMessage,
-                        onUnlockWithPasscode = { passcode ->
-                            val remainingMs = securityRepository.lockoutRemainingMs()
-                            if (remainingMs > 0) {
-                                val seconds = (remainingMs / 1000).coerceAtLeast(1)
-                                lockErrorMessage = "Too many attempts. Try again in ${seconds}s."
-                                false
-                            } else {
-                                val unlocked = securityRepository.verifyPasscode(passcode)
-                                lockErrorMessage = if (unlocked) {
-                                    ""
-                                } else {
-                                    val attempts = securityRepository.failedAttemptCount()
-                                    when {
-                                        attempts >= 10 -> "Too many attempts. Locked for 10 minutes."
-                                        attempts >= 7  -> "Too many attempts. Locked for 2 minutes."
-                                        attempts >= 5  -> "Too many attempts. Locked for 30 seconds."
-                                        else           -> "Incorrect passcode."
-                                    }
-                                }
-                                unlocked
-                            }
-                        },
+                        onUnlockWithPasscode = securityRepository::unlockWithPasscode,
                         onUnlockWithBiometric = if (securityState.biometricEnabled && biometricAvailable) {
                             {
-                                biometricAuthManager.authenticate(
+                                lockErrorMessage = ""
+                                val biometricAttempt = securityRepository.biometricAttempt()
+                                lockPrompt = biometricAuthManager.authenticate(
                                     activity = this@MainActivity,
                                     title = "Unlock Radafiq",
-                                    subtitle = "Verify with fingerprint, face unlock, or device credential.",
+                                    subtitle = "Verify with your device biometrics.",
+                                    allowDeviceCredential = false,
                                     onSuccess = {
-                                        lockErrorMessage = ""
-                                        securityRepository.unlock()
+                                        if (lockPrompt != null && auth.currentUser?.uid == lockOwner) {
+                                            lockPrompt = null
+                                            securityRepository.unlockWithBiometric(biometricAttempt)
+                                        }
                                     },
                                     onFailure = { message ->
-                                        lockErrorMessage = message
+                                        if (lockPrompt != null) {
+                                            lockPrompt = null
+                                            lockErrorMessage = message
+                                        }
                                     }
                                 )
                             }
-                        } else {
-                            null
-                        },
+                        } else null,
+                        onLogout = onLogout,
                         onResetWithRecovery = if (securityState.hasRecoveryQuestion) {
-                            { recoveryAnswer, newPasscode, enableBiometric ->
-                                val reset = securityRepository.resetPasscodeWithRecovery(
-                                    recoveryAnswer = recoveryAnswer,
-                                    newPasscode = newPasscode
-                                )
-                                if (reset) {
-                                    securityRepository.setBiometricEnabled(enableBiometric)
-                                    securityRepository.unlock()
-                                    lockErrorMessage = ""
-                                } else {
-                                    lockErrorMessage = "Recovery answer is incorrect."
+                            { answer, newPasscode ->
+                                securityRepository.resetPasscodeWithRecovery(answer, newPasscode) {
+                                    CredentialManagerHelper.reauthenticate(activityContext, checkNotNull(authUid))
                                 }
-                                reset
                             }
-                        } else {
-                            null
-                        }
+                        } else null
                     )
                 }
 
@@ -830,6 +861,7 @@ class MainActivity : FragmentActivity() {
                         ) {
                             DashboardScreen(
                                 navController = navController,
+                                isOnline = isOnline,
                                 selectedAccountIds = settingsState.selectedAccountIds,
                                 profileName = profile?.displayName.orEmpty(),
                                 vm = mainViewModel,
@@ -847,6 +879,7 @@ class MainActivity : FragmentActivity() {
                                 onBiometricEnabledChanged = ::changeBiometricUnlock,
                                 onEditProfile = { navController.navigate("profile") },
                                 onOpenSecuritySetup = { navController.navigate("securitySetup") },
+                                onOpenActivityLog = { navController.navigate("activityLog") },
                                 onBackupToDrive = {
                                     backupStatusMessage = "Choose where to save your backup."
                                     externalDocumentFlowInProgress = true
@@ -878,17 +911,7 @@ class MainActivity : FragmentActivity() {
                                 onDriveRestore = { launchDriveAction(DriveAction.RESTORE) },
                                 isDriveOperationInProgress = driveOperationInProgress,
                                 driveBackupStatusMessage = driveStatusMessage,
-                                onLogout = {
-                                    coroutineScope.launch {
-                                        profileRepository.signOut()
-                                        CredentialManagerHelper.signOut()
-                                        LocalIdentityRepository.resetIdentity(applicationContext)
-                                        settingsRepository.reloadForCurrentUser()
-                                        mainViewModel.reinitialize()
-                                        profileRepository.observeCurrentUserProfile()
-                                        navController.popBackStack("dashboard", false)
-                                    }
-                                },
+                                onLogout = onLogout,
                                 onLock = onLock,
                                 onOpenCustomer = { customerId ->
                                     navController.navigate("customerDetail/$customerId")
@@ -925,12 +948,14 @@ class MainActivity : FragmentActivity() {
                         ) {
                             AddPaymentScreen(
                                 selectedAccountIds = settingsState.selectedAccountIds,
+                                vm = mainViewModel,
                                 onNavigateBack = { navController.popBackStack() },
                             )
                         }
 
                         composable(
-                            "customerDetail/{customerId}",
+                            "customerDetail/{customerId}?transactionId={transactionId}",
+                            arguments = listOf(navArgument("transactionId") { defaultValue = "" }),
                             enterTransition = { fadeIn(tween(300)) },
                             exitTransition = { fadeOut(tween(200)) },
                             popEnterTransition = { fadeIn(tween(300)) },
@@ -939,6 +964,7 @@ class MainActivity : FragmentActivity() {
                             val customerId = backStackEntry.arguments?.getString("customerId").orEmpty()
                             CustomerDetailScreen(
                                 customerId = customerId,
+                                focusedTransactionId = backStackEntry.arguments?.getString("transactionId").orEmpty(),
                                 selectedAccountIds = settingsState.selectedAccountIds,
                                 vm = mainViewModel,
                                 onBack = { navController.popBackStack() },
@@ -988,36 +1014,18 @@ class MainActivity : FragmentActivity() {
                             popExitTransition = { fadeOut(tween(200)) }
                         ) {
                             ProfileSetupScreen(
-                                profile = profile,
+                                profile = editableProfile,
                                 onSave = { displayName, businessName, email, photoUrl ->
-                                    coroutineScope.launch {
-                                        try {
-                                            profileRepository.saveProfile(displayName, businessName, email, photoUrl)
-                                        } catch (e: Exception) {
-                                            android.util.Log.e("SignIn", "Profile save from profile screen failed", e)
-                                        }
+                                    saveProfile(displayName, businessName, email, photoUrl) {
                                         navController.popBackStack()
                                     }
                                 },
-                                onSignInWithGoogle = {
-                                    coroutineScope.launch {
-                                        pendingProfileCallback = { name, _, email, photo ->
-                                            coroutineScope.launch {
-                                                try {
-                                                    profileRepository.saveProfile(name, profile?.businessName.orEmpty(), email, photo)
-                                                } catch (e: Exception) {
-                                                    android.util.Log.e("SignIn", "Profile save after sign-in failed", e)
-                                                }
-                                            }
-                                        }
-                                        signInWithGoogle { signInResult ->
-                                            restorePreviouslyAuthorizedDriveBackup(signInResult.email)
-                                        }
-                                    }
-                                },
-                                googleSignInInProgress = profileGoogleSignInInProgress || loginRestoreInProgress,
-                                loginRestoreInProgress = loginRestoreInProgress,
-                                signInErrorMessage = profileSignInErrorMessage
+                                onSignInWithGoogle = { coroutineScope.launch { signInWithGoogle() } },
+                                googleAccountEmail = googleUser?.email,
+                                canSaveProfile = FirebaseAuth.getInstance().currentUser != null,
+                                googleSignInInProgress = profileGoogleSignInInProgress,
+                                statusErrorMessage = profileStatusError,
+                                profileSaveInProgress = profileSaveInProgress
                             )
                         }
 
@@ -1028,41 +1036,40 @@ class MainActivity : FragmentActivity() {
                             popEnterTransition = { fadeIn(tween(300)) },
                             popExitTransition = { fadeOut(tween(200)) }
                         ) {
-                            if (securityState.hasPasscode) {
-                                ChangePasscodeScreen(
-                                    currentRecoveryQuestion = securityState.recoveryQuestion,
-                                    onSave = { currentPasscode, newPasscode, recoveryQuestion, recoveryAnswer ->
-                                        val updated = securityRepository.updatePasscode(
-                                            currentPasscode = currentPasscode,
-                                            newPasscode = newPasscode,
-                                            recoveryQuestion = recoveryQuestion,
-                                            recoveryAnswer = recoveryAnswer
-                                        )
-                                        if (updated) {
-                                            securityRepository.unlock()
-                                            navController.popBackStack()
-                                        }
-                                        updated
-                                    }
-                                )
-                            } else {
-                                SecuritySetupScreen(
-                                    biometricAvailable = biometricAvailable,
-                        initialRecoveryQuestion = profile?.email?.takeIf { it.isNotBlank() }?.let {
-                                        "What is your email ID?"
-                                    }.orEmpty(),
-                                    onSave = { passcode, recoveryQuestion, recoveryAnswer, enableBiometric ->
-                                        securityRepository.setPasscode(
-                                            passcode = passcode,
-                                            recoveryQuestion = recoveryQuestion,
-                                            recoveryAnswer = recoveryAnswer
-                                        )
-                                        securityRepository.setBiometricEnabled(enableBiometric)
-                                        securityRepository.unlock()
-                                        navController.popBackStack()
-                                    }
+                            var confirmingRecoveryKey by remember { mutableStateOf(false) }
+                            var revealedKey by remember { mutableStateOf<String?>(null) }
+                            ChangePasscodeScreen(
+                                currentRecoveryQuestion = securityState.recoveryQuestion,
+                                onShowRecoveryKey = { confirmingRecoveryKey = true },
+                                onSave = { current, newPasscode, question, answer ->
+                                    securityRepository.updatePasscode(current, newPasscode, question, answer)
+                                    navController.popBackStack()
+                                }
+                            )
+                            if (confirmingRecoveryKey) {
+                                VerifyRecoveryKeyAccessDialog(
+                                    onVerify = { pin ->
+                                        revealedKey = securityRepository.revealRecoveryKey(pin)
+                                        confirmingRecoveryKey = false
+                                    },
+                                    onDismiss = { confirmingRecoveryKey = false }
                                 )
                             }
+                            revealedKey?.let { key ->
+                                RecoveryKeyDialog(key, onConfirm = { revealedKey = null }, initial = false) {
+                                    checkNotNull(recoveryKeyVault).save(this@MainActivity, it)
+                                }
+                            }
+                        }
+
+                        composable("activityLog") {
+                            ActivityLogScreen(
+                                vm = mainViewModel,
+                                onBack = { navController.popBackStack() },
+                                onOpenTransaction = { customerId, transactionId ->
+                                    navController.navigate("customerDetail/${Uri.encode(customerId)}?transactionId=${Uri.encode(transactionId)}")
+                                }
+                            )
                         }
 
                         composable(
@@ -1087,6 +1094,7 @@ class MainActivity : FragmentActivity() {
                                 onBiometricEnabledChanged = ::changeBiometricUnlock,
                                 onEditProfile = { navController.navigate("profile") },
                                 onOpenSecuritySetup = { navController.navigate("securitySetup") },
+                                onOpenActivityLog = { navController.navigate("activityLog") },
                                 onBackupToDrive = {
                                     backupStatusMessage = "Choose where to save your backup."
                                     externalDocumentFlowInProgress = true
@@ -1118,17 +1126,7 @@ class MainActivity : FragmentActivity() {
                                 onDriveRestore = { launchDriveAction(DriveAction.RESTORE) },
                                 isDriveOperationInProgress = driveOperationInProgress,
                                 driveBackupStatusMessage = driveStatusMessage,
-                                onLogout = {
-                                    coroutineScope.launch {
-                                        profileRepository.signOut()
-                                        CredentialManagerHelper.signOut()
-                                        LocalIdentityRepository.resetIdentity(applicationContext)
-                                        settingsRepository.reloadForCurrentUser()
-                                        mainViewModel.reinitialize()
-                                        profileRepository.observeCurrentUserProfile()
-                                        navController.popBackStack("dashboard", false)
-                                    }
-                                },
+                                onLogout = onLogout,
                                 onLock = onLock
                             ) {
                                 navController.popBackStack("dashboard", false)

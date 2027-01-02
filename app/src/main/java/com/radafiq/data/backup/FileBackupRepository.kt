@@ -39,16 +39,14 @@ class FileBackupRepository(
                     }
                 } ?: -1L
 
-                if (fileSize > 50 * 1024 * 1024) {
+                if (fileSize > BackupJsonSerializer.MAX_BACKUP_BYTES) {
                     error("Backup file is too large (max 50 MB).")
                 }
 
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Unable to read the selected backup file.")
 
-                inputStream.bufferedReader().use { reader ->
-                    reader.readText()
-                }
+                BackupJsonSerializer.readBackup(inputStream)
             }
         }
     }

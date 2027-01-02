@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -28,6 +30,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -44,26 +50,7 @@ fun ShimmerLoadingScreen(
     shimmerColor: Color = Color(0x33FFFFFF),
     modifier: Modifier = Modifier
 ) {
-    val transition = rememberInfiniteTransition(label = "shimmerTransition")
-    val shimmerTranslate by transition.animateFloat(
-        initialValue = -300f,
-        targetValue = 1000f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shimmerTranslate"
-    )
-
-    val shimmerBrush = Brush.linearGradient(
-        colors = listOf(
-            Color.Transparent,
-            shimmerColor,
-            Color.Transparent
-        ),
-        start = Offset(shimmerTranslate, 0f),
-        end = Offset(shimmerTranslate + 200f, 0f)
-    )
+    val shimmerBrush = animatedShimmerBrush(shimmerColor)
 
     Column(
         modifier = modifier
@@ -170,12 +157,86 @@ fun ShimmerLoadingScreen(
 }
 
 @Composable
+internal fun LedgerLoadingSkeleton(modifier: Modifier = Modifier) {
+    val brush = animatedShimmerBrush(Color.White.copy(alpha = if (LocalRadafiqDarkTheme.current) 0.12f else 0.75f))
+    val line = RoundedCornerShape(6.dp)
+    val card = MaterialTheme.shapes.extraLarge
+
+    Column(
+        modifier = modifier.fillMaxSize()
+            .semantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate }
+            .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                ShimmerBlock(width = 40.dp, height = 40.dp, brush = brush, shape = MaterialTheme.shapes.medium)
+                ShimmerBlock(width = 76.dp, height = 14.dp, brush = brush, shape = line)
+            }
+            ShimmerBlock(Modifier.fillMaxWidth(0.56f), height = 32.dp, brush = brush, shape = line)
+            ShimmerBlock(Modifier.fillMaxWidth(0.33f), height = 14.dp, brush = brush, shape = line)
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = card,
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 22.dp, vertical = 21.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                ShimmerBlock(width = 120.dp, height = 14.dp, brush = brush, shape = line)
+                ShimmerBlock(Modifier.fillMaxWidth(0.72f), height = 40.dp, brush = brush, shape = line)
+                ShimmerBlock(width = 92.dp, height = 12.dp, brush = brush, shape = line)
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    repeat(2) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            ShimmerBlock(Modifier.fillMaxWidth(0.68f), height = 11.dp, brush = brush, shape = line)
+                            ShimmerBlock(Modifier.fillMaxWidth(0.88f), height = 19.dp, brush = brush, shape = line)
+                        }
+                    }
+                }
+            }
+        }
+
+        ShimmerBlock(Modifier.fillMaxWidth(), height = 52.dp, brush = brush, shape = MaterialTheme.shapes.medium)
+        ShimmerBlock(width = 132.dp, height = 20.dp, brush = brush, shape = line)
+        repeat(2) {
+            ShimmerBlock(Modifier.fillMaxWidth(), height = 94.dp, brush = brush, shape = card)
+        }
+    }
+}
+
+@Composable
+private fun animatedShimmerBrush(shimmerColor: Color): Brush {
+    val transition = rememberInfiniteTransition(label = "shimmerTransition")
+    val shimmerTranslate by transition.animateFloat(
+        initialValue = -300f,
+        targetValue = 1000f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmerTranslate"
+    )
+    return Brush.linearGradient(
+        colors = listOf(Color.Transparent, shimmerColor, Color.Transparent),
+        start = Offset(shimmerTranslate, 0f),
+        end = Offset(shimmerTranslate + 200f, 0f)
+    )
+}
+
+@Composable
 private fun ShimmerBlock(
     modifier: Modifier = Modifier,
     width: Dp = Dp.Unspecified,
     height: Dp,
     brush: Brush,
-    shape: RoundedCornerShape
+    shape: Shape
 ) {
     val baseColor = Color(0x1A666666)
     Box(

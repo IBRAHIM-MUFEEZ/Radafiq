@@ -1,3 +1,4 @@
+import AccountPicker from '../components/AccountPicker';
 import React, { useState, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
@@ -288,7 +289,7 @@ export default function SavingsPage() {
           </button>
           <button
             className="btn"
-            style={{ flex: 1, background: 'var(--warning)', color: 'white' }}
+            style={{ flex: 1, background: 'var(--warning)', color: 'var(--bg)' }}
             disabled={customer.savingsBalance <= 0}
             onClick={openWithdraw}
           >
@@ -401,20 +402,14 @@ export default function SavingsPage() {
               <div className="form-group">
                 <label className="form-label">Bank Account (where savings are held)</label>
                 {availableBankAccounts.length > 0 ? (
-                  <select
-                    className="form-select"
+                  <AccountPicker options={availableBankAccounts} placeholder="No specific account"
                     value={bankAccountId}
                     onChange={e => {
                       const opt = availableBankAccounts.find(a => a.id === e.target.value);
                       setBankAccountId(e.target.value);
                       setBankAccountName(opt?.name ?? '');
                     }}
-                  >
-                    <option value="">— No specific account —</option>
-                    {availableBankAccounts.map(a => (
-                      <option key={a.id} value={a.id}>{a.name}</option>
-                    ))}
-                  </select>
+                  />
                 ) : (
                   <input
                     className="form-input"
@@ -520,7 +515,7 @@ export default function SavingsPage() {
               <button className="btn btn-outline" onClick={() => setShowWithdraw(false)}>Cancel</button>
               <button
                 className="btn"
-                style={{ background: 'var(--warning)', color: 'white' }}
+                style={{ background: 'var(--warning)', color: 'var(--bg)' }}
                 onClick={handleWithdraw}
                 disabled={
                   saving ||

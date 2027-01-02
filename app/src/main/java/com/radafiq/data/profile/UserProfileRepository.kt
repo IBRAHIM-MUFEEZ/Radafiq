@@ -1,11 +1,11 @@
 package com.radafiq.data.profile
 
 import com.radafiq.data.auth.LocalIdentityRepository
-import com.google.android.gms.tasks.Task
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,12 +80,10 @@ class UserProfileRepository(
         email: String,
         photoUrl: String = ""
     ) {
-        // FIX-4: Validate email format before writing to Firestore
         val trimmedEmail = email.trim()
-        if (trimmedEmail.isNotBlank() &&
-            !android.util.Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()
-        ) {
-            android.util.Log.w("UserProfile", "saveProfile called with invalid email: $trimmedEmail — skipping email field")
+        require(displayName.isNotBlank()) { "Enter a display name." }
+        require(trimmedEmail.isBlank() || android.util.Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
+            "Enter a valid email address."
         }
         val userId = LocalIdentityRepository.userId()
         profileDocument(userId)
@@ -104,25 +102,12 @@ class UserProfileRepository(
             .await()
     }
 
-    suspend fun exportProfileMap(): Map<String, Any> {
-        val snapshot = profileDocument(LocalIdentityRepository.userId()).get().await()
+    suspend fun exportProfileMap(source: Source = Source.DEFAULT): Map<String, Any> {
+        val snapshot = profileDocument(LocalIdentityRepository.userId()).get(source).await()
         return snapshot.data.orEmpty()
             .filterKeys { it != "phoneNumber" }
     }
 
-    suspend fun restoreProfileMap(data: Map<String, Any>) {
-        restoreProfileMapAsync(data).await()
-    }
-
-    fun restoreProfileMapAsync(data: Map<String, Any>): Task<Void> {
-        val sanitizedData = data
-            .filterKeys { it != "phoneNumber" }
-            .toMutableMap<String, Any>()
-        sanitizedData["phoneNumber"] = FieldValue.delete()
-
-        return profileDocument(LocalIdentityRepository.userId())
-            .set(sanitizedData, SetOptions.merge())
-    }
 
     private fun profileDocument(uid: String) = db.collection("users")
         .document(uid)

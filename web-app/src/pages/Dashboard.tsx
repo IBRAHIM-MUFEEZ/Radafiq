@@ -1,13 +1,13 @@
+import AnimatedAvatar from '../components/AnimatedAvatar';
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { TrendingUp, TrendingDown, Sparkles } from 'lucide-react';
+import { TrendingUp, TrendingDown, Plus, ArrowRight } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatMoney, getGreeting } from '../utils/format';
 import { CardSummary, CustomerSummary, isVisibleInTransactions, isScheduledForFutureMonth } from '../types/models';
-import AnimatedAvatar from '../components/AnimatedAvatar';
+import RadafiqLogo from '../components/RadafiqLogo';
 import AnimatedMoney from '../components/AnimatedMoney';
-import SpotlightCard from '../components/animations/SpotlightCard';
 import BlurText from '../components/animations/BlurText';
 import ScrollReveal from '../components/animations/ScrollReveal';
 
@@ -31,7 +31,7 @@ export function computeEmiDueMaps(
       const due = t.isSettled ? 0 : Math.max(0, t.amount - t.partialPaidAmount);
       if (due <= 0) return;
       if (t.emiGroupId) {
-        // Visible installments are payable now → Current Due
+        // Visible installments are payable now → Customer due
         // Future installments are still in the pipeline → EMI Outstanding
         if (isVisibleInTransactions(t, today)) {
           nonEmiMap.set(t.accountId, (nonEmiMap.get(t.accountId) ?? 0) + due);
@@ -61,25 +61,6 @@ const itemVariants = {
   visible: { opacity: 1, y: 0, transition: { duration: 0.4, ease: 'easeOut' as const } },
 };
 
-// ── Hero panel ────────────────────────────────────────────────────────────────
-function HeroPanel({ title, value, subtitle }: { title: string; value: number; subtitle: string }) {
-  return (
-    <SpotlightCard spotlightColor="rgba(91, 127, 255, 0.06)">
-      <motion.div
-        className="hero-panel"
-        style={{ marginBottom: '1rem' }}
-        variants={itemVariants}
-      >
-        <p style={{ fontSize: '0.8125rem', fontWeight: 600, opacity: 0.8, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 8 }}>{title}</p>
-        <h1 style={{ fontSize: '2.25rem', fontWeight: 800, marginBottom: 8, letterSpacing: '-0.02em' }}>
-          <AnimatedMoney value={value} duration={800} />
-        </h1>
-        <p style={{ fontSize: '0.875rem', opacity: 0.75 }}>{subtitle}</p>
-      </motion.div>
-    </SpotlightCard>
-  );
-}
-
 // ── Activity card (per account) ───────────────────────────────────────────────
 const ActivityCard = React.memo(function ActivityCard({ card, currentDue, emiOutstanding }: {
   card: CardSummary;
@@ -91,7 +72,6 @@ const ActivityCard = React.memo(function ActivityCard({ card, currentDue, emiOut
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <SpotlightCard spotlightColor={isCredit ? 'rgba(245, 87, 108, 0.06)' : 'rgba(45, 212, 160, 0.06)'}>
     <motion.div
       className="flow-card"
       style={{ '--card-accent': accentColor, marginBottom: '0.75rem', cursor: 'pointer' } as React.CSSProperties}
@@ -129,7 +109,7 @@ const ActivityCard = React.memo(function ActivityCard({ card, currentDue, emiOut
                 borderRadius: 8, padding: '6px 10px',
               }}>
                 <div style={{ fontSize: '0.6875rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Current Due
+                  Customer due
                 </div>
                 <div style={{ fontSize: '0.9375rem', fontWeight: 700, color: 'var(--warning)', marginTop: 2 }}>
                   <AnimatedMoney value={currentDue} />
@@ -183,7 +163,6 @@ const ActivityCard = React.memo(function ActivityCard({ card, currentDue, emiOut
         </div>
       </div>
     </motion.div>
-    </SpotlightCard>
   );
 });
 
@@ -197,7 +176,6 @@ interface PersonSummary {
 
 const PersonCard = React.memo(function PersonCard({ person }: { person: PersonSummary }) {
   return (
-    <SpotlightCard spotlightColor="rgba(167, 139, 250, 0.06)">
     <motion.div
       className="flow-card"
       style={{ '--card-accent': 'var(--primary)', marginBottom: '0.75rem' } as React.CSSProperties}
@@ -219,7 +197,6 @@ const PersonCard = React.memo(function PersonCard({ person }: { person: PersonSu
         </div>
       </div>
     </motion.div>
-    </SpotlightCard>
   );
 });
 
@@ -243,32 +220,8 @@ export default function Dashboard() {
   const totalPaid    = customers.reduce((s, c) => s + c.creditDueAmount, 0);
   const totalBalance = customers.reduce((s, c) => s + c.balance, 0);
 
-  const { emiOutstandingByAccount, nonEmiDueByAccount } = useMemo(() => {
-    const emiMap    = new Map<string, number>();
-    const nonEmiMap = new Map<string, number>();
-    const today     = new Date();                        // hoisted — computed once
-    customers.forEach(customer => {
-      customer.transactions.forEach(t => {
-        if (t.accountKind === 'person') return;
-        const due = t.isSettled ? 0 : Math.max(0, t.amount - t.partialPaidAmount);
-        if (due <= 0) return;
-        if (t.emiGroupId) {
-          // Visible installments are payable now → Current Due
-          // Future installments are still in the pipeline → EMI Outstanding
-          if (isVisibleInTransactions(t, today)) {
-            nonEmiMap.set(t.accountId, (nonEmiMap.get(t.accountId) ?? 0) + due);
-          } else {
-            emiMap.set(t.accountId, (emiMap.get(t.accountId) ?? 0) + due);
-          }
-        } else {
-          if (!isScheduledForFutureMonth(t, today)) {
-            nonEmiMap.set(t.accountId, (nonEmiMap.get(t.accountId) ?? 0) + due);
-          }
-        }
-      });
-    });
-    return { emiOutstandingByAccount: emiMap, nonEmiDueByAccount: nonEmiMap };
-  }, [customers]);
+  const { emiOutstandingByAccount, nonEmiDueByAccount } = useMemo(() => computeEmiDueMaps(customers), [customers]);
+  const [accountFilter, setAccountFilter] = useState('all');
 
   const personSummaries = useMemo((): PersonSummary[] => {
     const map = new Map<string, PersonSummary>();
@@ -295,66 +248,38 @@ export default function Dashboard() {
 
   return (
     <motion.div
-      className="page-content"
+      className="page-content home-page"
       ref={pageRef}
       variants={containerVariants}
       initial="hidden"
       animate="visible"
     >
-      {/* Header */}
-      <motion.div
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.5rem' }}
-        variants={itemVariants}
-      >
-        <div>
-          <p className="text-muted text-sm" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {greeting}
-            <Sparkles size={12} style={{ color: 'var(--warning)', opacity: 0.6 }} />
-          </p>
-          <BlurText as="h2" text={name} delay={0.1} duration={0.4} blurAmount={8} />
-        </div>
-        <AnimatedAvatar
-          name={name}
-          photoUrl={profile?.photoUrl}
-          size={44}
-          onClick={() => navigate('/settings')}
-          style={{ cursor: 'pointer' }}
-        />
-      </motion.div>
-
-      {/* Hero panel */}
-      <HeroPanel
-        title="Outstanding Balance"
-        value={totalBalance}
-        subtitle={`${visibleCards.length} active account(s) contributing to your ledger flow.`}
-      />
-
-      {/* Metrics */}
-      <ScrollReveal direction="up" distance={20}>
-      <motion.div className="flow-card" style={{ marginBottom: '1.5rem' }} variants={itemVariants}>
-        <div className="two-col">
-          <div className="metric-pill">
-            <span className="label">Total Used</span>
-            <span className="value" style={{ background: 'linear-gradient(135deg, var(--warning), var(--orange))', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>
-              <AnimatedMoney value={totalUsed} />
-            </span>
-          </div>
-          <div className="metric-pill">
-            <span className="label">Total Paid</span>
-            <span className="value" style={{ background: 'linear-gradient(135deg, var(--secondary), var(--cyan))', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>
-              <AnimatedMoney value={totalPaid} />
-            </span>
-          </div>
-        </div>
-      </motion.div>
-      </ScrollReveal>
-
-      {/* Account Activity */}
+      <div className="home-brand"><span><RadafiqLogo size={38} />Radafiq</span>
+        <time>{new Date().toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}</time>
+      </div>
+      <header className="welcome">
+        <h2>{greeting.replace(/,$/, '')}</h2>
+        <p>{name}</p>
+      </header>
+      <section className="ledger-balance">
+        Outstanding balance
+        <h1>{formatMoney(totalBalance)}</h1>
+        <p>{visibleCards.length} active {visibleCards.length === 1 ? 'account' : 'accounts'}</p>
+        <div><span>Total used<strong>{formatMoney(totalUsed)}</strong></span>
+          <span>Total paid<strong>{formatMoney(totalPaid)}</strong></span></div>
+      </section>
+      <button className="ledger-action" onClick={() => navigate('/customers', { state: { add: true } })}>
+        <Plus size={20}/>Add customer<ArrowRight size={20}/>
+      </button>
       <ScrollReveal direction="up" distance={20}>
       <motion.div style={{ marginBottom: '1rem' }} variants={itemVariants}>
-        <h3 style={{ marginBottom: 4 }}>Account Activity</h3>
-        <p className="text-muted text-sm" style={{ marginBottom: '1rem' }}>Live summary of your accounts and person balances.</p>
-
+        <div className="ledger-heading"><h3>Account activity</h3>
+          <select className="form-select" aria-label="Account activity" value={accountFilter} onChange={e => setAccountFilter(e.target.value)}>
+            <option value="all">All accounts</option>
+            {visibleCards.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            {personSummaries.map(p => <option key={p.personId} value={p.personId}>{p.personName}</option>)}
+          </select>
+        </div>
         {visibleCards.length === 0 && personSummaries.length === 0 ? (
           <motion.div
             className="empty-state"
@@ -367,8 +292,8 @@ export default function Dashboard() {
             <p>As customers and payments are recorded, activity cards will appear here.</p>
           </motion.div>
         ) : (
-          <motion.div variants={containerVariants} initial="hidden" animate="visible">
-            {[...visibleCards].sort((a, b) => b.payable - a.payable).slice(0, 6).map((card, i) => {
+          <motion.div className="account-grid" variants={containerVariants} initial="hidden" animate="visible">
+            {visibleCards.filter(c => accountFilter === 'all' || c.id === accountFilter).sort((a, b) => b.payable - a.payable).slice(0, 6).map((card, i) => {
               const isCredit = card.accountKind === 'credit_card';
               const currentDue = nonEmiDueByAccount.get(card.id) ?? 0;
               const emiOutstanding = emiOutstandingByAccount.get(card.id) ?? 0;
@@ -382,17 +307,17 @@ export default function Dashboard() {
                 </motion.div>
               );
             })}
-            {visibleCards.length > 6 && (
+            {accountFilter === 'all' && visibleCards.length > 6 && (
               <p className="text-muted text-xs" style={{ textAlign: 'center', padding: '0.5rem 0' }}>
                 Showing 6 of {visibleCards.length} accounts — open Accounts tab to see all
               </p>
             )}
-            {personSummaries.slice(0, 6).map((person, i) => (
+            {personSummaries.filter(p => accountFilter === 'all' || p.personId === accountFilter).slice(0, 6).map((person, i) => (
               <motion.div key={person.personId} variants={itemVariants} custom={i}>
                 <PersonCard person={person} />
               </motion.div>
             ))}
-            {personSummaries.length > 6 && (
+            {accountFilter === 'all' && personSummaries.length > 6 && (
               <p className="text-muted text-xs" style={{ textAlign: 'center', padding: '0.5rem 0' }}>
                 Showing 6 of {personSummaries.length} persons — open Accounts tab to see all
               </p>

@@ -232,6 +232,7 @@ export interface CustomerSummary {
 }
 
 export interface CardSummary {
+  stored?: boolean;
   id: string;
   name: string;
   accountKind: AccountKind;
@@ -283,6 +284,12 @@ export interface BackupRecord {
   fields: Record<string, unknown>;
 }
 
+export interface BackupTransactionHistory {
+  transactionId: string;
+  settlements: BackupRecord[];
+  transfers: BackupRecord[];
+}
+
 export interface FirestoreBackupPayload {
   version: number;
   exportedAt: string;
@@ -293,6 +300,8 @@ export interface FirestoreBackupPayload {
   transactions: BackupRecord[];
   payments: BackupRecord[];
   savings: BackupRecord[];
+  activityLog?: BackupRecord[];
+  transactionHistory?: BackupTransactionHistory[];
 }
 
 // ── App Settings ──────────────────────────────────────────────────────────────

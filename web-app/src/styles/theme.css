@@ -45,6 +45,7 @@
 
 /* ── Dark Theme ──────────────────────────────────────────────────────── */
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg:            #07070D;
   --bg-deep:       #07070D;
   --surface:       #161620;
@@ -75,8 +76,14 @@
   --color-primary: var(--primary);
 }
 
+:where(button, a, [role="button"]):focus-visible {
+  outline: 2px solid var(--primary-deep);
+  outline-offset: 3px;
+}
+
 /* ── Light Theme ─────────────────────────────────────────────────────── */
 [data-theme="light"] {
+  color-scheme: light;
   --bg:            #F7F5F0;
   --bg-deep:       #F7F5F0;
   --surface:       #FFFFFF;
