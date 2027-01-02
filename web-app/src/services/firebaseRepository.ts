@@ -23,7 +23,7 @@ import {
   waitForPendingWrites,
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import { todayString } from '../utils/format';
+import { formatMoney, todayString } from '../utils/format';
 import {
   AccountKind,
   CardSummary,
@@ -296,6 +296,7 @@ function buildAppData(
       payable: 0,
       dueAmount: (data.dueAmount as number) ?? 0,
       dueDate: (data.dueDate as string) ?? '',
+      stored: true,
       remindersEnabled: (data.remindersEnabled as boolean) ?? false,
       reminderEmail: (data.reminderEmail as string) ?? '',
       reminderWhatsApp: (data.reminderWhatsApp as string) ?? '',
@@ -439,21 +440,78 @@ export async function syncLedger(uid: string): Promise<void> {
 
 // ── Customer CRUD ─────────────────────────────────────────────────────────────
 
+function activityCol(uid: string) {
+  return collection(userRoot(uid), 'activityLog');
+}
+
+export function listenActivity(uid: string, receive: (records: BackupRecord[]) => void, failed: () => void) {
+  return onSnapshot(query(activityCol(uid), orderBy('occurredAt', 'desc')), snap => {
+    receive(snap.docs.map(row => ({ id: row.id, fields: row.data({ serverTimestamps: 'estimate' }) })));
+  }, failed);
+}
+
+function activity(action: string, data: Record<string, unknown>, ids: string[] = []) {
+  return {
+    action, occurredAt: serverTimestamp(), customerId: data.customerId ?? '',
+    customerName: data.customerName ?? '', transactionName: data.transactionName ?? data.name ?? '',
+    transactionIds: ids, transactionCount: ids.length || 1, amount: data.amount ?? null,
+    accountId: data.accountId ?? '', accountName: data.accountName ?? '', changes: [],
+  };
+}
+
 export async function addCustomer(uid: string, name: string): Promise<string> {
-  const ref = await addDoc(customersCol(uid), {
-    name,
-    creditDueAmount: 0,
-    isDeleted: false,
-  });
+  const ref = doc(customersCol(uid));
+  const batch = writeBatch(db);
+  batch.set(ref, { name, creditDueAmount: 0, isDeleted: false });
+  batch.set(doc(activityCol(uid)), activity('CUSTOMER_ADDED', { customerId: ref.id, customerName: name }));
+  await batch.commit();
   return ref.id;
 }
 
 export async function deleteCustomer(uid: string, customerId: string, customerName: string): Promise<void> {
-  await setDoc(
-    doc(customersCol(uid), customerId),
-    { name: customerName, isDeleted: true, deletedAt: serverTimestamp() },
-    { merge: true }
-  );
+  const batch = writeBatch(db);
+  batch.update(doc(customersCol(uid), customerId), { isDeleted: true, deletedAt: serverTimestamp() });
+  batch.set(doc(activityCol(uid)), activity('CUSTOMER_REMOVED', { customerId, customerName }));
+  await batch.commit();
+}
+
+export async function renameCustomer(uid: string, customerId: string, previous: string, input: string) {
+  const name = input.trim();
+  if (!name || name === previous) return;
+  const normalize = (value: string) => value.trim().toLowerCase();
+  const [customers, entries, savings] = await Promise.all([
+    getDocsFromServer(customersCol(uid)), getDocsFromServer(transactionsCol(uid)),
+    getDocsFromServer(query(savingsCol(uid), where('customerId', '==', customerId))),
+  ]);
+  const others = customers.docs.filter(c => c.id !== customerId);
+  if (others.some(c => normalize(c.get('name') || '') === normalize(name))) {
+    throw new Error('Another customer already has this name.');
+  }
+  const unique = !others.some(c => normalize(c.get('name') || '') === normalize(previous));
+  const related = entries.docs.filter(row => row.get('customerId') === customerId ||
+    (!row.get('customerId') && !row.get('legacyUnassigned') &&
+      [normalize(previous), normalize(name)].includes(normalize(row.get('customerName') || ''))));
+  const refs = [...related, ...savings.docs];
+  if (refs.length > 498) throw new Error('This ledger is too large to rename in a single update.');
+  await runTransaction(db, async tx => {
+    const customer = await tx.get(doc(customersCol(uid), customerId));
+    if (customer.get('name') !== previous || customer.get('isDeleted')) throw new Error('The customer changed. Please retry.');
+    const rows = await Promise.all(refs.map(r => tx.get(r.ref)));
+    for (const row of rows) {
+      if (!row.exists() || row.get('legacyUnassigned')) continue;
+      const owner = row.get('customerId');
+      if (owner && owner !== customerId) continue;
+      if (!owner && (!unique || normalize(row.get('customerName') || '') !== normalize(previous))) {
+        throw new Error('A legacy entry has an ambiguous customer name.');
+      }
+      tx.update(row.ref, { customerId, customerName: name });
+    }
+    tx.update(customer.ref, { name });
+    tx.set(doc(activityCol(uid)), {
+      ...activity('CUSTOMER_RENAMED', { customerId, customerName: name }),
+      changes: [{ field: 'Name', oldValue: previous, newValue: name }],
+    });
+  });
 }
 
 export async function restoreCustomer(uid: string, customerId: string): Promise<void> {
@@ -510,6 +568,7 @@ export async function permanentlyDeleteCustomer(uid: string, customerId: string,
     const parent = await transaction.get(customer);
     if (parent.get('isDeleted') !== true) throw new Error('This customer is no longer in the recycle bin.');
     transaction.delete(customer);
+    transaction.set(doc(activityCol(uid)), activity('CUSTOMER_DELETED', { customerId, customerName: name }));
   });
 }
 
@@ -561,12 +620,23 @@ export async function addTransaction(
     data.emiIndex = params.emiIndex ?? 0;
     data.emiTotal = params.emiTotal ?? 0;
   }
-  await addDoc(transactionsCol(uid), data);
+  await addSplitTransactionsBatch(uid, [data]);
+}
+
+function recordTransactions(uid: string, batch: ReturnType<typeof writeBatch>, rows: Record<string, unknown>[]) {
+  if (!rows.length) throw new Error('Add a transaction first.');
+  const ids = rows.map(row => {
+    const ref = doc(transactionsCol(uid));
+    batch.set(ref, row);
+    return ref.id;
+  });
+  const amount = rows.reduce((sum, row) => sum + Number(row.amount), 0);
+  batch.set(doc(activityCol(uid)), activity('TRANSACTION_ADDED', { ...rows[0], amount }, ids));
 }
 
 export async function addSplitTransactionsBatch(uid: string, splits: Record<string, unknown>[]): Promise<void> {
   const batch = writeBatch(db);
-  splits.forEach(data => batch.set(doc(transactionsCol(uid)), data));
+  recordTransactions(uid, batch, splits);
   await batch.commit();
 }
 
@@ -584,13 +654,13 @@ export async function convertEmiInstallmentToSplit(
   // Delete the original single-account EMI installment
   batch.delete(doc(transactionsCol(uid), originalTransactionId));
   // Create the replacement split docs (each carries emiGroupId etc.)
-  splits.forEach(data => batch.set(doc(transactionsCol(uid)), data));
+  recordTransactions(uid, batch, splits);
   await batch.commit();
 }
 
 export async function addEmiTransactionsBatch(uid: string, instalments: Record<string, unknown>[]): Promise<void> {
   const batch = writeBatch(db);
-  instalments.forEach(data => batch.set(doc(transactionsCol(uid)), data));
+  recordTransactions(uid, batch, instalments);
   await batch.commit();
 }
 
@@ -618,7 +688,23 @@ export async function updateTransaction(
     dueDate: deleteField(),
     personName: params.personName || deleteField(),
   };
-  await setDoc(doc(transactionsCol(uid), transactionId), data, { merge: true });
+  await runTransaction(db, async tx => {
+    const ref = doc(transactionsCol(uid), transactionId);
+    const before = (await tx.get(ref)).data();
+    if (!before) throw new Error('This transaction was deleted.');
+    const fields = { transactionName: 'Description', amount: 'Amount', transactionDate: 'Date',
+      accountName: 'Account', accountType: 'Type', personName: 'Person' };
+    const changes = Object.entries(fields).flatMap(([key, field]) => {
+      const display = (value: unknown) => key === 'amount' ? formatMoney(Number(value)) : String(value ?? '');
+      const oldValue = display(before[key]);
+      const newValue = display(key === 'personName' ? params.personName : data[key]);
+      return oldValue === newValue ? [] : [{ field, oldValue, newValue }];
+    });
+    tx.update(ref, data);
+    if (changes.length) tx.set(doc(activityCol(uid)), {
+      ...activity('TRANSACTION_EDITED', { ...before, ...data }, [transactionId]), changes,
+    });
+  });
 }
 
 export async function deleteTransaction(uid: string, transactionId: string): Promise<void> {
@@ -653,6 +739,10 @@ async function deleteTransactionRecords(
           throw new Error('A transaction changed owners. Review the customer before retrying.');
         }
       }
+      if (!customer && offset + 400 >= refs.length) {
+        const row = (await transaction.get(parent)).data();
+        if (row) transaction.set(doc(activityCol(uid)), activity('TRANSACTION_REMOVED', row, [transactionId]));
+      }
       refs.slice(offset, offset + 400).forEach(ref => transaction.delete(ref));
     });
   }
@@ -671,17 +761,26 @@ export async function addPartialPayment(uid: string, transactionId: string, amou
     if (!Number.isSafeInteger(total) || !Number.isSafeInteger(paid) || paid < 0 || paise > total - paid) {
       throw new Error('The payment exceeds the current balance or the balance is invalid.');
     }
-    const next = (paid + paise) / 100;
-    transaction.update(ref, { partialPaidAmount: next, lastPartialPaymentDate: date });
+    const accountWasStored = typeof current.accountId === 'string' && current.accountId.length > 0 &&
+      !current.accountId.includes('/') && (await transaction.get(doc(accountsCol(uid), current.accountId))).exists();
+    const fullyPaid = paid + paise === total;
+    const next = fullyPaid ? paid / 100 : (paid + paise) / 100;
+    transaction.update(ref, fullyPaid
+      ? { isSettled: true, settledDate: date }
+      : { partialPaidAmount: next, lastPartialPaymentDate: date });
+    transaction.set(doc(activityCol(uid)), {
+      ...activity(fullyPaid ? 'TRANSACTION_SETTLED' : 'TRANSACTION_PARTIALLY_SETTLED', current, [transactionId]),
+      amountSettled: paise / 100, paymentDate: date, accountWasStored,
+    });
     transaction.set(historyRef, {
       transactionId,
       customerId: typeof current.customerId === 'string' ? current.customerId : '',
-      type: 'partial',
-      amount: paise / 100,
+      type: fullyPaid ? 'settled' : 'partial',
+      amount: fullyPaid ? total / 100 : paise / 100,
       previousPartialPaid: paid / 100,
       newPartialPaid: next,
       previousIsSettled: false,
-      newIsSettled: false,
+      newIsSettled: fullyPaid,
       date,
       timestamp: serverTimestamp(),
     });
@@ -697,10 +796,17 @@ export async function toggleTransactionSettled(uid: string, transactionId: strin
     if (!current) throw new Error('This transaction was deleted.');
     const previousIsSettled = current.isSettled === true;
     if (previousIsSettled === isSettled) return;
+    const accountWasStored = typeof current.accountId === 'string' && current.accountId.length > 0 &&
+      !current.accountId.includes('/') && (await transaction.get(doc(accountsCol(uid), current.accountId))).exists();
     const previousPartialPaid = current.partialPaidAmount ?? 0;
     transaction.update(ref, {
       isSettled,
       settledDate: isSettled ? date : deleteField(),
+    });
+    transaction.set(doc(activityCol(uid)), {
+      ...activity(isSettled ? 'TRANSACTION_SETTLED' : 'TRANSACTION_REOPENED', current, [transactionId]),
+      amountSettled: isSettled ? Math.max(0, Math.round(((current.amount ?? 0) - previousPartialPaid) * 100)) / 100 : null,
+      paymentDate: date, accountWasStored,
     });
     transaction.set(historyRef, {
       transactionId,
@@ -732,7 +838,7 @@ export async function transferTransaction(
   splitGroupId?: string,
   emiGroupId?: string,
 ): Promise<void> {
-  const batch = writeBatch(db);
+  if (oldCustomerId === newCustomerId) throw new Error('Choose a different customer.');
   const refsToUpdate: Set<string> = new Set([transactionId]);
 
   // Run split and EMI queries in parallel
@@ -748,27 +854,33 @@ export async function transferTransaction(
   splitSnap?.forEach(d => refsToUpdate.add(d.id));
   emiSnap?.forEach(d => refsToUpdate.add(d.id));
 
-  refsToUpdate.forEach(id => {
-    batch.update(doc(transactionsCol(uid), id), {
-      customerId: newCustomerId,
-      customerName: newCustomerName,
+  const ids = Array.from(refsToUpdate);
+  if (ids.length > 249) throw new Error('This transfer is too large to record in one update.');
+  await runTransaction(db, async tx => {
+    const [source, destination, ...rows] = await Promise.all([
+      tx.get(doc(customersCol(uid), oldCustomerId)), tx.get(doc(customersCol(uid), newCustomerId)),
+      ...ids.map(id => tx.get(doc(transactionsCol(uid), id))),
+    ]);
+    if (!source.exists() || !destination.exists() || source.get('isDeleted') || destination.get('isDeleted') ||
+        rows.some(row => !row.exists() || row.get('customerId') !== oldCustomerId)) {
+      throw new Error('The transfer details changed. Refresh and try again.');
+    }
+    const history = {
+      fromCustomerId: oldCustomerId, fromCustomerName: source.get('name') || oldCustomerName,
+      toCustomerId: newCustomerId, toCustomerName: destination.get('name') || newCustomerName,
+      transactionIds: ids,
+    };
+    const log = doc(activityCol(uid));
+    for (const row of rows) {
+      tx.update(row.ref, { customerId: newCustomerId, customerName: history.toCustomerName });
+      tx.set(doc(transferHistoryCol(uid, row.id), log.id), { ...history, timestamp: serverTimestamp() });
+    }
+    tx.set(log, {
+      ...activity('TRANSACTION_TRANSFERRED', rows[0].data()!, ids), ...history,
+      customerId: newCustomerId, customerName: history.toCustomerName,
+      amount: rows.reduce((sum, row) => sum + Number(row.get('amount')), 0),
     });
   });
-
-  // Record transfer history under ALL sibling transaction IDs
-  refsToUpdate.forEach(id => {
-    const transferHistoryRef = doc(transferHistoryCol(uid, id));
-    batch.set(transferHistoryRef, {
-      fromCustomerId: oldCustomerId,
-      fromCustomerName: oldCustomerName,
-      toCustomerId: newCustomerId,
-      toCustomerName: newCustomerName,
-      transactionIds: Array.from(refsToUpdate),
-      timestamp: serverTimestamp(),
-    });
-  });
-
-  await batch.commit();
 }
 
 export async function getTransferHistory(uid: string, transactionId: string): Promise<TransferHistoryEntry[]> {
@@ -960,13 +1072,14 @@ export async function exportBackup(
   profile: Record<string, unknown>,
   settings: Record<string, unknown>
 ): Promise<FirestoreBackupPayload> {
-  const [customerSnap, accountSnap, txnSnap, paymentSnap, savingsSnap, profileSnap] = await Promise.all([
+  const [customerSnap, accountSnap, txnSnap, paymentSnap, savingsSnap, profileSnap, logs] = await Promise.all([
     getDocsFromServer(customersCol(uid)),
     getDocsFromServer(accountsCol(uid)),
     getDocsFromServer(transactionsCol(uid)),
     getDocsFromServer(paymentsCol(uid)),
     getDocsFromServer(savingsCol(uid)),
     getDocFromServer(profileDoc(uid)),
+    getDocsFromServer(activityCol(uid)),
   ]);
 
   const toRecords = (snap: QuerySnapshot): BackupRecord[] =>
@@ -994,6 +1107,7 @@ export async function exportBackup(
     transactions,
     payments: toRecords(paymentSnap),
     savings: toRecords(savingsSnap),
+    activityLog: toRecords(logs),
     transactionHistory,
   };
 }
@@ -1014,6 +1128,7 @@ export async function restoreBackup(uid: string, payload: FirestoreBackupPayload
     [transactionsCol(uid), payload.transactions],
     [paymentsCol(uid), payload.payments],
     [savingsCol(uid), payload.savings],
+    [activityCol(uid), payload.activityLog ?? []],
     ...(payload.transactionHistory ?? []).flatMap(history => [
       [settlementHistoryCol(uid, history.transactionId), history.settlements],
       [transferHistoryCol(uid, history.transactionId), history.transfers],

@@ -10,7 +10,7 @@ import LandingPage from './pages/LandingPage';
 import Dashboard from './pages/Dashboard';
 
 // All other pages lazy-loaded — they load on first visit
-const Background3D = lazy(() => import('./components/Background3D'));
+const ActivityPage = lazy(() => import('./pages/ActivityPage'));
 const ProfileSetup = lazy(() => import('./pages/ProfileSetup'));
 const SecuritySetup = lazy(() => import('./pages/SecuritySetup'));
 const AppLock = lazy(() => import('./pages/AppLock'));
@@ -147,9 +147,6 @@ function AppRoutes() {
 
   return (
     <Layout>
-      <Suspense fallback={null}>
-        <Background3D />
-      </Suspense>
       <AnimatedPage>
         <Routes>
           <Route path="/dashboard" element={<Dashboard />} />
@@ -161,6 +158,7 @@ function AppRoutes() {
           <Route path="/savings" element={<SavingsPage key="overview" />} />
           <Route path="/emi" element={<EmiSchedulePage />} />
           <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/settings/activity" element={<ActivityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

@@ -80,6 +80,7 @@ export function backupFromJson(json: string): FirestoreBackupPayload {
     transactions,
     payments: readRecords(data.payments),
     savings: readRecords(data.savings),
+    ...(data.activityLog === undefined ? {} : { activityLog: readRecords(data.activityLog) }),
     transactionHistory,
   };
 }

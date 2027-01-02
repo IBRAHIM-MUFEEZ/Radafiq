@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom';
+import { ChevronRight, History, Sun, Moon } from 'lucide-react';
 import React, { useState, useRef, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { useApp } from '../context/AppContext';
@@ -139,9 +141,6 @@ export default function SettingsPage() {
     >
       <motion.div variants={itemVariants}>
         <h2 style={{ marginBottom: '0.5rem' }}>Settings</h2>
-        <p className="text-muted text-sm" style={{ marginBottom: '1.5rem' }}>
-          Manage profile, security, backups, and account configuration.
-        </p>
       </motion.div>
 
       {/* Profile */}
@@ -151,7 +150,7 @@ export default function SettingsPage() {
         variants={itemVariants}
         whileHover={{ y: -1 }}
       >
-        <h3 style={{ marginBottom: '0.75rem' }}>Profile</h3>
+        {editProfile && <h3>Edit profile</h3>}
         {editProfile ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.875rem' }}>
             <div className="form-group">
@@ -175,20 +174,23 @@ export default function SettingsPage() {
           </div>
         ) : (
           <>
-            <div className="font-semibold" style={{ fontSize: '1rem' }}>{profile?.displayName || 'Profile not set up'}</div>
-            <div className="text-muted text-sm" style={{ marginTop: 2 }}>{profile?.businessName || 'Add your business details'}</div>
-            <button className="btn btn-primary" style={{ marginTop: '0.875rem', display: 'inline-block' }} onClick={() => {
+            <button className="profile-edit" onClick={() => {
               setDisplayName(profile?.displayName ?? '');
               setBusinessName(profile?.businessName ?? '');
               setEmail(profile?.email ?? '');
               setEditProfile(true);
             }}>
-              Edit Profile
+              {profile?.photoUrl && <img src={profile.photoUrl} alt="" referrerPolicy="no-referrer" />}
+              <span><strong>{profile?.displayName || 'Profile not set up'}</strong>
+                <span>{profile?.email || profile?.businessName}</span>Edit profile</span>
+              <ChevronRight />
             </button>
           </>
         )}
       </motion.div>
 
+      <Link className="ledger-action" to="/settings/activity"><History size={21} />Activity log<ChevronRight /></Link>
+      <div className="mobile-extras"><Link to="/savings">Savings</Link><Link to="/analytics">Analytics</Link></div>
       {/* Security */}
       <motion.div
         className="flow-card"
@@ -248,7 +250,9 @@ export default function SettingsPage() {
 
         {security.hasRecoveryQuestion && (
           <p className="text-muted text-xs" style={{ marginTop: 10 }}>
-            Recovery question: {security.recoveryQuestion}
+            {security.recoveryQuestion === '_internal_google_auth_recovery'
+              ? 'Enter your current passcode to set a new one.'
+              : 'Recovery question · ' + security.recoveryQuestion}
           </p>
         )}
 
@@ -358,32 +362,11 @@ export default function SettingsPage() {
         whileHover={{ y: -1 }}
       >
         <h3 style={{ marginBottom: '0.875rem' }}>Appearance</h3>
-        <div className="two-col">
-          <motion.button
-            className={`btn ${settings.themeMode === 'LIGHT' ? 'btn-primary' : 'btn-outline'}`}
-            aria-pressed={settings.themeMode === 'LIGHT'}
-            style={{ height: 56, fontSize: '0.9375rem', transition: 'all 0.3s ease' }}
-            onClick={() => setThemeMode('LIGHT')}
-            whileTap={{ scale: 0.97 }}
-          >
-            <span aria-hidden="true" style={{ fontSize: '1.2rem', display: 'inline-block' }}>
-              ☀️
-            </span>
-            {' '}Light
-          </motion.button>
-          <motion.button
-            className={`btn ${settings.themeMode === 'DARK' ? 'btn-primary' : 'btn-outline'}`}
-            aria-pressed={settings.themeMode === 'DARK'}
-            style={{ height: 56, fontSize: '0.9375rem', transition: 'all 0.3s ease' }}
-            onClick={() => setThemeMode('DARK')}
-            whileTap={{ scale: 0.97 }}
-          >
-            <span aria-hidden="true" style={{ fontSize: '1.2rem', display: 'inline-block' }}>
-              🌙
-            </span>
-            {' '}Dark
-          </motion.button>
-        </div>
+        <button type="button" role="switch" aria-label="Dark mode" aria-checked={settings.themeMode === 'DARK'}
+          className="theme-switch" onClick={() => setThemeMode(settings.themeMode === 'LIGHT' ? 'DARK' : 'LIGHT')}>
+          {settings.themeMode === 'LIGHT' ? 'Light mode' : 'Dark mode'}
+          <span>{settings.themeMode === 'LIGHT' ? <Sun size={18}/> : <Moon size={18}/>}</span>
+        </button>
       </motion.div>
 
 

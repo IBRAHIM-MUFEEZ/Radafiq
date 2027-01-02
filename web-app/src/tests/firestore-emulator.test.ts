@@ -86,6 +86,10 @@ describe.runIf(import.meta.env.VITE_RADAFIQ_TEST_EMULATORS === '1')('local Fires
     await toggleTransactionSettled(uid, payable.id, true, '2026-12-11');
     await toggleTransactionSettled(uid, payable.id, true, '2026-12-11');
     await toggleTransactionSettled(uid, payable.id, false, '');
+    const log = await getDocsFromServer(collection(db, 'users', uid, 'activityLog'));
+    expect(log.size).toBe(3);
+    expect(log.docs.find(d => d.get('action') === 'TRANSACTION_PARTIALLY_SETTLED')?.get('amountSettled')).toBe(60);
+    expect(log.docs.find(d => d.get('action') === 'TRANSACTION_SETTLED')?.get('amountSettled')).toBe(40);
     const history = await getDocsFromServer(collection(payable, 'settlementHistory'));
     expect(history.docs.map(record => record.get('type')).sort()).toEqual(['partial', 'settled', 'unsettled']);
 
@@ -111,5 +115,35 @@ describe.runIf(import.meta.env.VITE_RADAFIQ_TEST_EMULATORS === '1')('local Fires
     expect((await getDocFromServer(selectedSavings)).exists()).toBe(false);
     expect((await getDocFromServer(other)).exists()).toBe(true);
     expect((await getDocFromServer(legacy)).get('legacyUnassigned')).toBe(true);
+
+    const repo = await import('../services/firebaseRepository');
+    const source = await repo.addCustomer(uid, 'First');
+    const destination = await repo.addCustomer(uid, 'Second');
+    const data = { transactionName: 'Sample', amount: 2500, transactionDate: '2026-01-01',
+      accountKind: 'credit_card' as const, accountId: 'card', accountName: 'Test card' };
+    await repo.addTransaction(uid, { ...data, customerId: source, customerName: 'First' });
+    await repo.renameCustomer(uid, source, 'First', 'Renamed');
+    const row = (await getDocsFromServer(transactions)).docs.find(d => d.get('customerId') === source)!;
+    expect(row.get('customerName')).toBe('Renamed');
+    await repo.updateTransaction(uid, row.id, { ...data, amount: 2800 });
+    await repo.transferTransaction(uid, row.id, destination, 'Second', source, 'Renamed');
+    await repo.addPartialPayment(uid, row.id, 500, '2026-01-02');
+    await repo.addPartialPayment(uid, row.id, 2300, '2026-01-03');
+    expect((await getDocFromServer(row.ref)).get('isSettled')).toBe(true);
+    const archive = backupFromJson(backupToJson(await repo.exportBackup(uid, {}, {})));
+    const events = archive.activityLog!.map(item => item.fields);
+    expect(events).toContainEqual(expect.objectContaining({
+      action: 'TRANSACTION_SETTLED', amountSettled: 2300, transactionIds: [row.id],
+    }));
+    expect(events.find(e => e.action === 'TRANSACTION_EDITED')?.changes).toContainEqual({
+      field: 'Amount', oldValue: '₹2,500.00', newValue: '₹2,800.00',
+    });
+    expect(events.find(e => e.action === 'TRANSACTION_TRANSFERRED')).toMatchObject({
+      fromCustomerName: 'Renamed', toCustomerName: 'Second', amount: 2800, transactionIds: [row.id],
+    });
+    const copy = await localClient('backup-copy', true);
+    await expect(repo.restoreBackup(copy.uid, archive)).rejects.toThrow();
+    await repo.restoreBackup(uid, archive);
+    expect((await getDocsFromServer(collection(db, 'users', uid, 'activityLog'))).size).toBe(events.length);
   }, 30_000);
 });

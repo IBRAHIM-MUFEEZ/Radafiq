@@ -232,6 +232,7 @@ export interface CustomerSummary {
 }
 
 export interface CardSummary {
+  stored?: boolean;
   id: string;
   name: string;
   accountKind: AccountKind;
@@ -299,6 +300,7 @@ export interface FirestoreBackupPayload {
   transactions: BackupRecord[];
   payments: BackupRecord[];
   savings: BackupRecord[];
+  activityLog?: BackupRecord[];
   transactionHistory?: BackupTransactionHistory[];
 }
 

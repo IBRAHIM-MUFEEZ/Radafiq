@@ -1,14 +1,13 @@
-import React, { useState, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import ReactDOM from 'react-dom';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Search, Plus, RefreshCw, Trash2, RotateCcw, Settings, Sparkles } from 'lucide-react';
+import { Search, Plus, RefreshCw, Trash2, RotateCcw, Check, Users } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatMoney } from '../utils/format';
 import { CustomerSummary } from '../types/models';
 import AnimatedAvatar from '../components/AnimatedAvatar';
 import AnimatedMoney from '../components/AnimatedMoney';
-import BlurText from '../components/animations/BlurText';
 
 const containerVariants = {
   hidden: { opacity: 0 },
@@ -25,14 +24,6 @@ const itemVariants = {
 
 const CustomerRow = React.memo(function CustomerRow({ customer, onClick, index }: { customer: CustomerSummary; onClick: () => void; index: number }) {
   const txnCount = customer.transactions.length;
-  const [sparkle, setSparkle] = useState(false);
-
-  const handleClick = useCallback((e: React.MouseEvent) => {
-    setSparkle(true);
-    setTimeout(() => setSparkle(false), 500);
-    onClick();
-  }, [onClick]);
-
   return (
     <motion.div
       className="flow-card customer-card"
@@ -44,20 +35,10 @@ const CustomerRow = React.memo(function CustomerRow({ customer, onClick, index }
       }}
       initial={{ opacity: 0, y: 14 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ delay: index * 0.04, duration: 0.35, ease: 'easeOut' }}
-      onClick={handleClick}
+      transition={{ delay: Math.min(index, 6) * 0.025, duration: 0.35, ease: 'easeOut' }}
+      onClick={onClick}
       whileHover={{ scale: 1.008, y: -2, transition: { duration: 0.2 } }}
     >
-      {/* Sparkle overlay */}
-      {sparkle && (
-        <div style={{
-          position: 'absolute', inset: 0,
-          background: 'radial-gradient(circle at center, color-mix(in srgb, var(--primary) 15%, transparent) 0%, transparent 70%)',
-          pointerEvents: 'none',
-          animation: 'fadeIn 0.3s ease reverse',
-          borderRadius: 'inherit',
-        }} />
-      )}
       <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
         <AnimatedAvatar name={customer.name} size={44} />
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -65,7 +46,7 @@ const CustomerRow = React.memo(function CustomerRow({ customer, onClick, index }
           <div className="text-muted text-sm">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               {txnCount} transaction{txnCount !== 1 ? 's' : ''}
-              {txnCount > 10 && <Sparkles size={10} style={{ color: 'var(--teal)', opacity: 0.6 }} />}
+
             </span>
           </div>
           {customer.savingsBalance > 0 && (
@@ -78,7 +59,7 @@ const CustomerRow = React.memo(function CustomerRow({ customer, onClick, index }
           <div style={{ fontWeight: 700, fontSize: '1.05rem', color: customer.balance > 0 ? 'var(--warning)' : 'var(--primary)' }}>
             <AnimatedMoney value={customer.balance} />
           </div>
-          <div className="text-muted text-xs">Balance</div>
+          <div className="text-muted text-xs">{customer.balance > 0 ? 'Due' : customer.balance < 0 ? 'Credit' : 'Settled'}</div>
         </div>
       </div>
     </motion.div>
@@ -97,7 +78,7 @@ const DeletedCustomerRow = React.memo(function DeletedCustomerRow({ customer, on
       style={{ '--card-accent': 'var(--red)', marginBottom: '0.75rem' } as React.CSSProperties}
       initial={{ opacity: 0, x: -12 }}
       animate={{ opacity: 1, x: 0 }}
-      transition={{ delay: index * 0.04, duration: 0.3, ease: 'easeOut' }}
+      transition={{ delay: Math.min(index, 6) * 0.025, duration: 0.3, ease: 'easeOut' }}
       whileHover={{ y: -2 }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -127,7 +108,11 @@ export default function CustomersPage() {
   const listRef = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState('');
   const [showRecycleBin, setShowRecycleBin] = useState(false);
-  const [showAddModal, setShowAddModal] = useState(false);
+  const location = useLocation();
+  const [showAddModal, setShowAddModal] = useState(location.state?.add === true);
+  React.useEffect(() => {
+    if (location.state?.add) navigate('/customers', { replace: true, state: null });
+  }, [location.state, navigate]);
   const [newName, setNewName] = useState('');
   const [adding, setAdding] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<CustomerSummary | null>(null);
@@ -194,50 +179,25 @@ export default function CustomersPage() {
       initial="hidden"
       animate="visible"
     >
-      {/* Header */}
-      <motion.div
-        style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '1rem' }}
-        variants={itemVariants}
-      >
-        <div>
-          {showRecycleBin ? (
-            <h2>Recycle Bin</h2>
-          ) : (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <BlurText as="h2" text="Customers" delay={0.05} duration={0.35} blurAmount={6} />
-              {customers.length > 0 && (
-                <span style={{
-                  fontSize: '0.75rem', fontWeight: 600, color: 'var(--primary)',
-                  background: 'color-mix(in srgb, var(--primary) 12%, transparent)',
-                  padding: '2px 10px', borderRadius: 999,
-                }}>
-                  {customers.length}
-                </span>
-              )}
-            </div>
-          )}
-          <p className="text-muted text-sm" style={{ marginTop: 4 }}>
-            {showRecycleBin ? 'Restore or permanently delete customers.' : 'Manage customer ledgers and transactions.'}
-          </p>
-        </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          {syncStatus.message && (
-            <span className={`text-xs ${syncStatus.state === 'ERROR' ? 'text-error' : syncStatus.state === 'SUCCESS' ? 'text-success' : 'text-muted'}`}>
-              {syncStatus.message}
-            </span>
-          )}
-          <button className="btn btn-ghost btn-ripple" onClick={triggerSync} title="Refresh" style={{ borderRadius: '50%', width: 36, height: 36, padding: 0 }}>
-            <RefreshCw size={16} className={syncStatus.state === 'SYNCING' ? 'rotating' : ''} />
-          </button>
-          <button className="btn btn-sm btn-outline btn-ripple" onClick={() => setShowRecycleBin(v => !v)}>
-            {showRecycleBin ? 'Customers' : 'Recycle Bin'}
-          </button>
-          <button className="btn btn-ghost btn-ripple" onClick={() => navigate('/settings')} style={{ borderRadius: '50%', width: 36, height: 36, padding: 0 }}>
-            <Settings size={16} />
-          </button>
-        </div>
-      </motion.div>
-
+      <h2>Customers</h2>
+      <p className="text-muted">{customers.length} active {customers.length === 1 ? 'ledger' : 'ledgers'}</p>
+      <div className="customer-toolbar">
+        <button className="ledger-action" onClick={() => setShowAddModal(true)}>
+          <Plus size={18} /> Add customer
+        </button>
+        <button className="btn btn-outline" aria-label="Refresh" onClick={triggerSync}>
+          <RefreshCw size={19} className={syncStatus.state === 'SYNCING' ? 'rotating' : ''} />
+        </button>
+      </div>
+      {syncStatus.message && <p role="status" className={syncStatus.state === 'ERROR' ? 'text-error' : 'text-muted'}>{syncStatus.message}</p>}
+      <div className="customer-tabs">
+        <button aria-pressed={!showRecycleBin} onClick={() => setShowRecycleBin(false)}>
+          {!showRecycleBin && <Check size={16}/>} Active
+        </button>
+        <button aria-pressed={showRecycleBin} onClick={() => setShowRecycleBin(true)}>
+          {showRecycleBin && <Check size={16}/>} Recycle bin
+        </button>
+      </div>
       {/* Search */}
       <motion.div style={{ position: 'relative', marginBottom: '1rem' }} variants={itemVariants}>
         <Search size={16} style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
@@ -253,9 +213,9 @@ export default function CustomersPage() {
       {/* List */}
       {filtered.length === 0 ? (
         <motion.div className="empty-state" variants={itemVariants}>
-          <div className="empty-state-icon">👥</div>
-          <h3>{showRecycleBin ? 'Recycle bin is empty' : 'No customers yet'}</h3>
-          <p>{showRecycleBin ? 'Deleted customers will appear here.' : 'Tap + to add your first customer ledger.'}</p>
+          <div className="empty-state-icon"><Users/></div>
+          <h3>{search ? 'No matching customers' : showRecycleBin ? 'Recycle bin is empty' : 'No customers yet'}</h3>
+          <p>{search ? 'Try another name.' : showRecycleBin ? 'Deleted customers will appear here.' : 'Tap + to add your first customer ledger.'}</p>
         </motion.div>
       ) : (
         <div ref={listRef}>
@@ -337,42 +297,7 @@ export default function CustomersPage() {
             </div>
           ))}
         </div>,
-        document.body
-      )}
-
-      {/* FAB — also rendered into document.body via portal so it is truly fixed
-          to the viewport and never overlaps the customer list */}
-      {!showRecycleBin && ReactDOM.createPortal(
-        <motion.button
-          onClick={() => setShowAddModal(true)}
-          style={{
-            position: 'fixed',
-            bottom: 96,
-            right: 24,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            padding: '0.875rem 1.25rem',
-            borderRadius: 20,
-            background: 'var(--gradient-primary)',
-            color: '#FFFFFF',
-            border: 'none',
-            fontFamily: 'var(--font)',
-            fontSize: '0.9375rem',
-            fontWeight: 600,
-            cursor: 'pointer',
-            boxShadow: '0 4px 20px rgba(99, 102, 241, 0.35)',
-            zIndex: 50,
-          }}
-          initial={{ scale: 0, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          transition={{ delay: 0.3, type: 'spring', stiffness: 400, damping: 20 }}
-          whileHover={{ scale: 1.05, boxShadow: '0 6px 24px rgba(99, 102, 241, 0.45)' }}
-          whileTap={{ scale: 0.95 }}
-        >
-          <Plus size={18} /> Add Customer
-        </motion.button>,
-        document.body
+        document.querySelector('.app-layout') ?? document.body
       )}
 
       {/* Add modal */}

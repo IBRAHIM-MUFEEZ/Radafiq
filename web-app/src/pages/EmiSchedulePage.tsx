@@ -226,7 +226,7 @@ export default function EmiSchedulePage() {
                     {overdueCount > 0 && (
                       <span style={{
                         fontSize: '0.625rem', fontWeight: 700, padding: '2px 7px',
-                        borderRadius: 4, background: 'var(--red)', color: '#fff',
+                        borderRadius: 4, background: 'var(--red)', color: 'var(--bg)',
                         letterSpacing: '0.04em',
                       }}>
                         {overdueCount} OVERDUE
@@ -235,7 +235,7 @@ export default function EmiSchedulePage() {
                     {dueSoonCount > 0 && overdueCount === 0 && (
                       <span style={{
                         fontSize: '0.625rem', fontWeight: 700, padding: '2px 7px',
-                        borderRadius: 4, background: 'var(--warning)', color: '#fff',
+                        borderRadius: 4, background: 'var(--warning)', color: 'var(--bg)',
                         letterSpacing: '0.04em',
                       }}>
                         DUE SOON
